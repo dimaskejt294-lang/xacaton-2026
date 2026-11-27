@@ -19,6 +19,7 @@ import {
   Pencil,
   Plus,
   RefreshCw,
+  Search,
   Settings,
   ShieldCheck,
   Star,
@@ -30,12 +31,20 @@ import {
   X,
 } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
-import React, { useCallback, useEffect, useState } from 'react';
-import type { BookingStatus, LegalDocKey, LessonType, MasterDashboardData, MasterLesson } from '../types.ts';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import type {
+  BookingStatus,
+  LegalDocKey,
+  LessonType,
+  MasterDashboardData,
+  MasterFamily,
+  MasterLesson,
+} from '../types.ts';
 import {
   bookingStatusClasses,
   bookingStatusLabel,
   defaultNextWeekendDatetimeLocal,
+  formatBirthDateRu,
   formatDateRu,
   formatDateTimeRu,
   formatMoney,
@@ -47,9 +56,23 @@ import {
   pluralizeLessons,
   pluralizeYears,
   surgutDatetimeLocalToIso,
+  toSurgutDateKey,
 } from '../utils/format.ts';
+import {
+  computeAgeFromBirthDate,
+  createEmptyMoyKlassRow,
+  parseDelimitedTextToGrid,
+  parseTableGrid,
+  type ParsedMoyKlassRow,
+} from '../utils/moyklassParser.ts';
+import { FamilySearchPicker } from './FamilySearchPicker.tsx';
+import { MonthDateTimePicker } from './MonthDateTimePicker.tsx';
 import { ScheduleCalendarView } from './ScheduleCalendarView.tsx';
 import { SchoolJournalGrid } from './SchoolJournalGrid.tsx';
+import {
+  StudentEnrollPicker,
+  type EnrollableStudentOption,
+} from './StudentEnrollPicker.tsx';
 
 interface MasterPanelPageProps {
   onNavigate: (path: string) => void;
@@ -88,6 +111,7 @@ export const MasterPanelPage: React.FC<MasterPanelPageProps> = ({ onNavigate }) 
 
   // Create / edit lesson state
   const [showNewLesson, setShowNewLesson] = useState(false);
+  const [lessonModalOpen, setLessonModalOpen] = useState(false);
   const [editingLessonId, setEditingLessonId] = useState<number | null>(null);
   const [lessonTitle, setLessonTitle] = useState('Групповое занятие');
   const [lessonType, setLessonType] = useState<LessonType>('group');
@@ -122,9 +146,11 @@ export const MasterPanelPage: React.FC<MasterPanelPageProps> = ({ onNavigate }) 
   const [cardPhone, setCardPhone] = useState('');
   const [cardEmail, setCardEmail] = useState('');
   const [cardMax, setCardMax] = useState('');
+  const [cardVk, setCardVk] = useState('');
   const [cardChildId, setCardChildId] = useState<number | null>(null);
   const [cardChildName, setCardChildName] = useState('');
-  const [cardChildAge, setCardChildAge] = useState(10);
+  const [cardChildAge, setCardChildAge] = useState('');
+  const [cardChildBirthDate, setCardChildBirthDate] = useState('');
   const [savingStudentCard, setSavingStudentCard] = useState(false);
 
   const [addChildFamilyId, setAddChildFamilyId] = useState<number | null>(null);
@@ -159,7 +185,13 @@ export const MasterPanelPage: React.FC<MasterPanelPageProps> = ({ onNavigate }) 
   const [payCustomLessons, setPayCustomLessons] = useState('0');
   const [payMethod, setPayMethod] = useState<'cash' | 'transfer'>('cash');
 
-  // Receipts state
+  // Receipts & search state
+  const [lessonListSearch, setLessonListSearch] = useState('');
+  const [attendanceLogSearch, setAttendanceLogSearch] = useState('');
+  const [paymentSearchQuery, setPaymentSearchQuery] = useState('');
+  const [paymentReceiptFilter, setPaymentReceiptFilter] = useState<'all' | 'missing' | 'attached'>('all');
+  const [importPreviewSearch, setImportPreviewSearch] = useState('');
+  const [importedLinksSearch, setImportedLinksSearch] = useState('');
   const [receiptUrlInputs, setReceiptUrlInputs] = useState<Record<number, string>>({});
   const [previewReceipt, setPreviewReceipt] = useState<{
     name: string;
@@ -182,27 +214,27 @@ export const MasterPanelPage: React.FC<MasterPanelPageProps> = ({ onNavigate }) 
   const [heroGroupsText, setHeroGroupsText] = useState('до 4 мест');
   const [showHeroFreeCancel, setShowHeroFreeCancel] = useState(false);
   const [csvImportText, setCsvImportText] = useState('');
-  const [moyKlassRows, setMoyKlassRows] = useState<
-    Array<{
-      child_name: string;
-      phone: string;
-      email: string;
-      max_contact: string;
-      age: string;
-      parent_name: string;
-      remaining_lessons: string;
-    }>
-  >([
-    {
-      child_name: '',
-      phone: '',
-      email: '',
-      max_contact: '',
-      age: '10',
-      parent_name: '',
-      remaining_lessons: '0',
-    },
+  const [moyKlassRows, setMoyKlassRows] = useState<ParsedMoyKlassRow[]>([
+    createEmptyMoyKlassRow(),
   ]);
+  const [uploadingImportFile, setUploadingImportFile] = useState(false);
+  const [importingMoyKlass, setImportingMoyKlass] = useState(false);
+  const [importParseSummary, setImportParseSummary] = useState<{
+    fileName: string;
+    totalRows: number;
+    detectedColumns: string[];
+    ignoredColumns: string[];
+  } | null>(null);
+  const [importedStudentLinks, setImportedStudentLinks] = useState<
+    Array<{
+      family_id: number;
+      child_name: string;
+      parent_name: string;
+      phone: string;
+      access_token: string;
+    }>
+  >([]);
+  const [copiedImportToken, setCopiedImportToken] = useState<string | null>(null);
   const [editingLegalKey, setEditingLegalKey] = useState<LegalDocKey | null>(null);
   const [legalTitleInput, setLegalTitleInput] = useState('');
   const [legalTextInput, setLegalTextInput] = useState('');
@@ -221,6 +253,14 @@ export const MasterPanelPage: React.FC<MasterPanelPageProps> = ({ onNavigate }) 
     'Проверка связи! Сюда приходят напоминания о занятиях, чеки об оплате и отметки посещаемости.'
   );
   const [sendingBroadcast, setSendingBroadcast] = useState(false);
+
+  // Families & children search / filter / sort / pagination state
+  const [familySearchQuery, setFamilySearchQuery] = useState('');
+  const [familyQuickFilter, setFamilyQuickFilter] = useState<
+    'all' | 'has_lessons' | 'needs_renewal' | 'incomplete'
+  >('all');
+  const [familySortBy, setFamilySortBy] = useState<'alpha' | 'newest' | 'lessons'>('alpha');
+  const [familiesVisibleLimit, setFamiliesVisibleLimit] = useState(30);
 
   const [sessionToken, setSessionToken] = useState<string | null>(null);
 
@@ -292,6 +332,320 @@ export const MasterPanelPage: React.FC<MasterPanelPageProps> = ({ onNavigate }) 
       setLoading(false);
     }
   }, [masterFetch, payFamilyId, payTariffId]);
+
+  const familyFilterStats = useMemo(() => {
+    const families = data?.families ?? [];
+    let totalChildren = 0;
+    let hasLessons = 0;
+    let needsRenewal = 0;
+    let incomplete = 0;
+    for (const f of families) {
+      totalChildren += f.children.length;
+      if (f.remaining_lessons > 0) hasLessons += 1;
+      if (f.needs_renewal) needsRenewal += 1;
+      const isIncomplete =
+        !f.parent_name?.trim() ||
+        !f.phone?.trim() ||
+        f.children.some((c) => !c.birth_date?.trim());
+      if (isIncomplete) incomplete += 1;
+    }
+    return {
+      totalFamilies: families.length,
+      totalChildren,
+      hasLessons,
+      needsRenewal,
+      incomplete,
+    };
+  }, [data?.families]);
+
+  const filteredFamilies = useMemo(() => {
+    const families = data?.families ?? [];
+    const normalizeText = (s: string) => s.toLowerCase().replace(/ё/g, 'е').trim();
+    const rawTokens = normalizeText(familySearchQuery)
+      .split(/\s+/)
+      .filter(Boolean);
+
+    const matched = families.filter((f) => {
+      if (familyQuickFilter === 'has_lessons' && f.remaining_lessons <= 0) return false;
+      if (familyQuickFilter === 'needs_renewal' && !f.needs_renewal) return false;
+      if (familyQuickFilter === 'incomplete') {
+        const isIncomplete =
+          !f.parent_name?.trim() ||
+          !f.phone?.trim() ||
+          f.children.some((c) => !c.birth_date?.trim());
+        if (!isIncomplete) return false;
+      }
+
+      if (rawTokens.length === 0) return true;
+
+      const phoneDigits = (f.phone || '').replace(/\D/g, '');
+      const childHaystack = f.children
+        .map((c) =>
+          [
+            c.name,
+            c.age !== null && c.age !== undefined ? String(c.age) : '',
+            c.birth_date ? `${c.birth_date} ${formatBirthDateRu(c.birth_date)}` : '',
+            c.notes ?? '',
+          ].join(' ')
+        )
+        .join(' ');
+
+      const fullHaystack = normalizeText(
+        [
+          f.parent_name,
+          f.phone,
+          phoneDigits,
+          f.email,
+          f.vk_contact ?? '',
+          f.max_contact ?? '',
+          childHaystack,
+        ].join(' ')
+      );
+
+      return rawTokens.every((token) => {
+        if (fullHaystack.includes(token)) return true;
+        const tokenDigits = token.replace(/\D/g, '');
+        if (tokenDigits.length >= 3 && phoneDigits.includes(tokenDigits)) return true;
+        return false;
+      });
+    });
+
+    const sorted = [...matched];
+    if (familySortBy === 'alpha') {
+      sorted.sort((a, b) => {
+        const nameA = (a.children[0]?.name || a.parent_name || '').trim();
+        const nameB = (b.children[0]?.name || b.parent_name || '').trim();
+        return nameA.localeCompare(nameB, 'ru', { sensitivity: 'base' });
+      });
+    } else if (familySortBy === 'lessons') {
+      sorted.sort((a, b) => b.remaining_lessons - a.remaining_lessons || b.id - a.id);
+    } else {
+      sorted.sort((a, b) => b.id - a.id);
+    }
+    return sorted;
+  }, [data?.families, familySearchQuery, familyQuickFilter, familySortBy]);
+
+  useEffect(() => {
+    setFamiliesVisibleLimit(30);
+  }, [familySearchQuery, familyQuickFilter, familySortBy]);
+
+  // Build searchable student list for manual group enrollment:
+  // 1) Active clients (attended/booked within last 3 months OR paid / active subscription), A-Z
+  // 2) Remaining clients, A-Z
+  const enrollableStudents = useMemo<EnrollableStudentOption[]>(() => {
+    if (!data) return [];
+    const threeMonthsAgoMs = Date.now() - 90 * 24 * 60 * 60 * 1000;
+    const recentChildIds = new Set<number>();
+
+    for (const lesson of data.lessons) {
+      const lessonMs = Date.parse(lesson.start_time);
+      if (Number.isFinite(lessonMs) && lessonMs >= threeMonthsAgoMs) {
+        for (const b of lesson.bookings) {
+          if (b.status === 'attended' || b.status === 'booked') {
+            recentChildIds.add(b.child_id);
+          }
+        }
+      }
+    }
+
+    const paidFamilyIds = new Set<number>();
+    for (const p of data.payments) {
+      if (p.status === 'succeeded' && typeof p.family_id === 'number') {
+        paidFamilyIds.add(p.family_id);
+      }
+    }
+
+    const list: EnrollableStudentOption[] = [];
+    for (const f of data.families) {
+      const hasPaid = paidFamilyIds.has(f.id);
+      const hasActiveLessons = f.remaining_lessons > 0;
+      for (const c of f.children) {
+        const attendedRecently = recentChildIds.has(c.id);
+        const isActive = attendedRecently || hasPaid || hasActiveLessons;
+        let activeReason: string | undefined;
+        if (hasActiveLessons) {
+          activeReason = `Ост. ${pluralizeLessons(f.remaining_lessons)}`;
+        } else if (attendedRecently) {
+          activeReason = 'Был(а) за 3 мес.';
+        } else if (hasPaid) {
+          activeReason = 'Оплачивал(а)';
+        }
+
+        list.push({
+          id: c.id,
+          family_id: f.id,
+          name: c.name,
+          age: c.age,
+          parent_name: f.parent_name,
+          phone: f.phone,
+          vk_contact: f.vk_contact,
+          email: f.email,
+          notes: c.notes,
+          remaining_lessons: f.remaining_lessons,
+          is_active: isActive,
+          active_reason: activeReason,
+        });
+      }
+    }
+
+    list.sort((a, b) => {
+      if (a.is_active !== b.is_active) {
+        return a.is_active ? -1 : 1;
+      }
+      return a.name.localeCompare(b.name, 'ru', { sensitivity: 'base' });
+    });
+
+    return list;
+  }, [data]);
+
+  const { paidFamilyIds, activeFamilyIds, familyById } = useMemo(() => {
+    const paid = new Set<number>();
+    const active = new Set<number>();
+    const byId = new Map<number, MasterFamily>();
+    if (!data) {
+      return { paidFamilyIds: paid, activeFamilyIds: active, familyById: byId };
+    }
+    for (const f of data.families) {
+      byId.set(f.id, f);
+      if (f.remaining_lessons > 0) active.add(f.id);
+    }
+    for (const p of data.payments) {
+      if (p.status === 'succeeded' && typeof p.family_id === 'number') {
+        paid.add(p.family_id);
+        active.add(p.family_id);
+      }
+    }
+    for (const s of enrollableStudents) {
+      if (s.is_active) active.add(s.family_id);
+    }
+    return { paidFamilyIds: paid, activeFamilyIds: active, familyById: byId };
+  }, [data, enrollableStudents]);
+
+  const filteredFlatLessons = useMemo(() => {
+    if (!data) return [];
+    const tokens = lessonListSearch.toLowerCase().replace(/ё/g, 'е').trim().split(/\s+/).filter(Boolean);
+    if (tokens.length === 0) return data.lessons;
+    return data.lessons.filter((lesson) => {
+      const bookingsText = lesson.bookings
+        .map((b) => `${b.child_name} ${b.parent_name} ${b.phone} ${(b.phone || '').replace(/\D/g, '')}`)
+        .join(' ');
+      const waitlistText = lesson.waitlist
+        .map((w) => `${w.child_name} ${w.parent_name} ${w.phone} ${(w.phone || '').replace(/\D/g, '')}`)
+        .join(' ');
+      const haystack = `${lesson.title} ${lesson.description ?? ''} ${bookingsText} ${waitlistText}`
+        .toLowerCase()
+        .replace(/ё/g, 'е');
+      return tokens.every((tok) => {
+        if (haystack.includes(tok)) return true;
+        const digits = tok.replace(/\D/g, '');
+        return digits.length >= 3 && haystack.includes(digits);
+      });
+    });
+  }, [data, lessonListSearch]);
+
+  const filteredAttendanceLogs = useMemo(() => {
+    if (!data) return [];
+    const tokens = attendanceLogSearch.toLowerCase().replace(/ё/g, 'е').trim().split(/\s+/).filter(Boolean);
+    if (tokens.length === 0) return data.attendance_logs.slice(0, 25);
+    return data.attendance_logs
+      .filter((log) => {
+        const haystack = [
+          log.child_name,
+          log.lesson_title,
+          log.reason ?? '',
+          bookingStatusLabel(log.old_status),
+          bookingStatusLabel(log.new_status),
+        ]
+          .join(' ')
+          .toLowerCase()
+          .replace(/ё/g, 'е');
+        return tokens.every((tok) => haystack.includes(tok));
+      })
+      .slice(0, 60);
+  }, [data, attendanceLogSearch]);
+
+  const filteredPayments = useMemo(() => {
+    if (!data) return [];
+    const tokens = paymentSearchQuery.toLowerCase().replace(/ё/g, 'е').trim().split(/\s+/).filter(Boolean);
+    return data.payments.filter((p) => {
+      const hasReceipt = Boolean(p.receipt_url && isSafeReceiptUrl(p.receipt_url)) || p.has_receipt_file === 1;
+      if (paymentReceiptFilter === 'missing' && (p.status !== 'succeeded' || hasReceipt)) {
+        return false;
+      }
+      if (paymentReceiptFilter === 'attached' && !hasReceipt) {
+        return false;
+      }
+      if (tokens.length === 0) return true;
+      const fam = typeof p.family_id === 'number' ? familyById.get(p.family_id) : undefined;
+      const childrenNames = fam ? fam.children.map((c) => c.name).join(' ') : '';
+      const phone = p.phone || fam?.phone || '';
+      const phoneDigits = phone.replace(/\D/g, '');
+      const haystack = [
+        p.parent_name ?? '',
+        childrenNames,
+        phone,
+        phoneDigits,
+        fam?.vk_contact ?? '',
+        p.tariff_title ?? '',
+        String(p.amount),
+        paymentMethodLabel(p.payment_method),
+        paymentStatusLabel(p.status),
+      ]
+        .join(' ')
+        .toLowerCase()
+        .replace(/ё/g, 'е');
+      return tokens.every((tok) => {
+        if (haystack.includes(tok)) return true;
+        const digits = tok.replace(/\D/g, '');
+        return digits.length >= 3 && phoneDigits.includes(digits);
+      });
+    });
+  }, [data, paymentSearchQuery, paymentReceiptFilter, familyById]);
+
+  const filteredMoyKlassEntries = useMemo(() => {
+    const entries = moyKlassRows.map((row, idx) => ({ row, idx }));
+    const tokens = importPreviewSearch.toLowerCase().replace(/ё/g, 'е').trim().split(/\s+/).filter(Boolean);
+    if (tokens.length === 0) return entries;
+    return entries.filter(({ row }) => {
+      const phoneDigits = (row.phone || '').replace(/\D/g, '');
+      const haystack = [
+        row.child_name,
+        row.parent_name,
+        row.phone,
+        phoneDigits,
+        row.vk_contact,
+        row.email,
+        row.max_contact,
+        row.responsible_master ?? '',
+        row.lead_source ?? '',
+      ]
+        .join(' ')
+        .toLowerCase()
+        .replace(/ё/g, 'е');
+      return tokens.every((tok) => {
+        if (haystack.includes(tok)) return true;
+        const digits = tok.replace(/\D/g, '');
+        return digits.length >= 3 && phoneDigits.includes(digits);
+      });
+    });
+  }, [moyKlassRows, importPreviewSearch]);
+
+  const filteredImportedLinks = useMemo(() => {
+    const tokens = importedLinksSearch.toLowerCase().replace(/ё/g, 'е').trim().split(/\s+/).filter(Boolean);
+    if (tokens.length === 0) return importedStudentLinks;
+    return importedStudentLinks.filter((item) => {
+      const phoneDigits = (item.phone || '').replace(/\D/g, '');
+      const haystack = [item.child_name, item.parent_name, item.phone, phoneDigits]
+        .join(' ')
+        .toLowerCase()
+        .replace(/ё/g, 'е');
+      return tokens.every((tok) => {
+        if (haystack.includes(tok)) return true;
+        const digits = tok.replace(/\D/g, '');
+        return digits.length >= 3 && phoneDigits.includes(digits);
+      });
+    });
+  }, [importedStudentLinks, importedLinksSearch]);
 
   useEffect(() => {
     const checkSession = async () => {
@@ -370,16 +724,14 @@ export const MasterPanelPage: React.FC<MasterPanelPageProps> = ({ onNavigate }) 
     setLessonCapacity(lesson.capacity);
     setLessonPrice(lesson.single_price);
     setLessonDesc(lesson.description ?? '');
-    setShowNewLesson(true);
-    window.scrollTo({ top: 0, behavior: 'smooth' });
+    setLessonModalOpen(true);
   };
 
   const startCreateLessonOnDate = (dateKey: string) => {
     setBanner(null);
     resetLessonForm();
     setLessonStart(`${dateKey}T10:00`);
-    setShowNewLesson(true);
-    window.scrollTo({ top: 0, behavior: 'smooth' });
+    setLessonModalOpen(true);
   };
 
   const handleSaveLesson = async (e: React.FormEvent) => {
@@ -410,6 +762,7 @@ export const MasterPanelPage: React.FC<MasterPanelPageProps> = ({ onNavigate }) 
     }
     resetLessonForm();
     setShowNewLesson(false);
+    setLessonModalOpen(false);
     setBanner({
       type: 'success',
       text: isEditing ? 'Параметры занятия обновлены.' : 'Занятие добавлено в расписание.',
@@ -529,9 +882,11 @@ export const MasterPanelPage: React.FC<MasterPanelPageProps> = ({ onNavigate }) 
       setCardPhone(fam.phone);
       setCardEmail(fam.email ?? '');
       setCardMax(fam.max_contact ?? '');
+      setCardVk(fam.vk_contact ?? '');
       setCardChildId(chosenChild?.id ?? null);
       setCardChildName(chosenChild?.name ?? fam.parent_name);
-      setCardChildAge(chosenChild?.age ?? 10);
+      setCardChildAge(chosenChild?.age != null ? String(chosenChild.age) : '');
+      setCardChildBirthDate(chosenChild?.birth_date ?? '');
     },
     [data]
   );
@@ -552,9 +907,11 @@ export const MasterPanelPage: React.FC<MasterPanelPageProps> = ({ onNavigate }) 
             phone: cardPhone,
             email: cardEmail,
             max_contact: cardMax,
+            vk_contact: cardVk,
             child_id: cardChildId,
             child_name: cardChildName,
-            child_age: cardChildAge,
+            child_age: cardChildAge.trim() ? Number(cardChildAge) : null,
+            child_birth_date: cardChildBirthDate,
           }),
         }
       );
@@ -947,143 +1304,126 @@ export const MasterPanelPage: React.FC<MasterPanelPageProps> = ({ onNavigate }) 
   };
 
   const parseTableTextIntoRows = (rawText: string) => {
-    const lines = rawText
-      .replace(/^\uFEFF/, '')
-      .split(/\r?\n/)
-      .map((l) => l.trim())
-      .filter((l) => l.length > 0);
-    if (lines.length === 0) return;
-
-    const splitLine = (line: string) => {
-      const delim = line.includes('\t') ? '\t' : line.includes(';') ? ';' : ',';
-      return line.split(delim).map((c) => c.trim().replace(/^"|"$/g, ''));
-    };
-
-    const firstCols = splitLine(lines[0]);
-    const hasHeader = firstCols.some((c) =>
-      /фио|имя|ученик|клиент|родител|заказчик|телефон|phone|email|почта|возраст|рожд|остаток|абонем|баланс/i.test(
-        c
-      )
-    );
-
-    let idxChild = -1;
-    let idxParent = -1;
-    let idxPhone = -1;
-    let idxEmail = -1;
-    let idxMax = -1;
-    let idxAge = -1;
-    let idxLessons = -1;
-
-    if (hasHeader) {
-      firstCols.forEach((col, idx) => {
-        const h = col.toLowerCase();
-        if (idxChild === -1 && /ученик|реб[её]нок|клиент|фио|имя/.test(h) && !/родител|заказчик|ответствен/.test(h)) {
-          idxChild = idx;
-        } else if (idxParent === -1 && /родител|заказчик|ответствен|контакт/.test(h)) {
-          idxParent = idx;
-        } else if (idxPhone === -1 && /телефон|phone|моб|номер/.test(h) && !/max|макс/.test(h)) {
-          idxPhone = idx;
-        } else if (idxEmail === -1 && /email|e-mail|почт|mail/.test(h)) {
-          idxEmail = idx;
-        } else if (idxMax === -1 && /max|макс|мессендж|коммент|примеч/.test(h)) {
-          idxMax = idx;
-        } else if (idxAge === -1 && /возраст|рожд|age|лет/.test(h)) {
-          idxAge = idx;
-        } else if (idxLessons === -1 && /остаток|занят|абонем|уроков/.test(h)) {
-          idxLessons = idx;
-        }
+    const grid = parseDelimitedTextToGrid(rawText);
+    if (grid.length === 0) return;
+    const parsed = parseTableGrid(grid);
+    if (parsed.rows.length > 0) {
+      setMoyKlassRows(parsed.rows);
+      setImportParseSummary({
+        fileName: 'Вставленная таблица',
+        totalRows: parsed.rows.length,
+        detectedColumns: parsed.detectedColumns,
+        ignoredColumns: parsed.ignoredColumns,
       });
     }
+  };
 
-    const nextRows: typeof moyKlassRows = [];
-    const startIdx = hasHeader ? 1 : 0;
-    for (let i = startIdx; i < lines.length; i += 1) {
-      const cols = splitLine(lines[i]);
-      if (cols.every((c) => !c)) continue;
-
-      if (hasHeader && (idxChild !== -1 || idxParent !== -1 || idxPhone !== -1)) {
-        const childName = idxChild !== -1 ? (cols[idxChild] ?? '') : (cols[idxParent] ?? '');
-        const parentName = idxParent !== -1 ? (cols[idxParent] ?? '') : childName;
-        nextRows.push({
-          child_name: childName,
-          phone: idxPhone !== -1 ? (cols[idxPhone] ?? '') : '',
-          email: idxEmail !== -1 ? (cols[idxEmail] ?? '') : '',
-          max_contact: idxMax !== -1 ? (cols[idxMax] ?? '') : '',
-          age: idxAge !== -1 ? (cols[idxAge] || '10') : '10',
-          parent_name: parentName,
-          remaining_lessons: idxLessons !== -1 ? (cols[idxLessons] || '0') : '0',
+  const handleUploadSpreadsheetFile = async (file: File) => {
+    setBanner(null);
+    setUploadingImportFile(true);
+    try {
+      const formData = new FormData();
+      formData.append('file', file);
+      const res = await masterFetch('/api/master/import-parse-file', {
+        method: 'POST',
+        body: formData,
+      });
+      const body = (await res.json()) as {
+        file_name?: string;
+        rows?: ParsedMoyKlassRow[];
+        total_rows?: number;
+        detected_columns?: string[];
+        ignored_columns?: string[];
+        error?: string;
+      };
+      if (!res.ok || !Array.isArray(body.rows)) {
+        setBanner({
+          type: 'error',
+          text: body.error || 'Не удалось разобрать загруженный файл таблицы',
         });
-      } else if ((cols[2] ?? '').includes('@') || cols.length >= 6) {
-        nextRows.push({
-          child_name: cols[0] ?? '',
-          phone: cols[1] ?? '',
-          email: cols[2] ?? '',
-          max_contact: cols[3] ?? '',
-          age: cols[4] || '10',
-          parent_name: cols[5] && isNaN(Number(cols[5])) ? cols[5] : (cols[0] ?? ''),
-          remaining_lessons:
-            cols[5] && !isNaN(Number(cols[5])) ? cols[5] : (cols[6] || '0'),
-        });
-      } else {
-        nextRows.push({
-          child_name: cols[2] || cols[0] || '',
-          phone: cols[1] ?? '',
-          email: '',
-          max_contact: '',
-          age: cols[3] || '10',
-          parent_name: cols[0] ?? '',
-          remaining_lessons: cols[4] || '0',
-        });
+        return;
       }
-    }
-
-    if (nextRows.length > 0) {
-      setMoyKlassRows(nextRows);
+      setMoyKlassRows(body.rows.length > 0 ? body.rows : [createEmptyMoyKlassRow()]);
+      setImportParseSummary({
+        fileName: body.file_name || file.name,
+        totalRows: body.total_rows ?? body.rows.length,
+        detectedColumns: body.detected_columns ?? [],
+        ignoredColumns: body.ignored_columns ?? [],
+      });
+      setCsvImportText('');
+      setBanner({
+        type: 'success',
+        text: `Файл «${body.file_name || file.name}» распознан: найдено ${body.rows.length} строк. Проверьте таблицу ниже и нажмите «Импортировать в базу».`,
+      });
+    } catch {
+      setBanner({ type: 'error', text: 'Ошибка сети при загрузке файла таблицы' });
+    } finally {
+      setUploadingImportFile(false);
     }
   };
 
   const handleImportCsv = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (importingMoyKlass) return;
     setBanner(null);
     const nonEmptyRows = moyKlassRows.filter(
       (r) => r.child_name.trim() !== '' || r.parent_name.trim() !== ''
     );
-    const payload =
-      nonEmptyRows.length > 0
-        ? { rows: nonEmptyRows, csv_text: csvImportText }
-        : { csv_text: csvImportText };
-
-    const res = await masterFetch('/api/master/import-csv', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    });
-    const body = (await res.json()) as {
-      importedFamilies?: number;
-      importedChildren?: number;
-      error?: string;
-    };
-    if (!res.ok) {
-      setBanner({ type: 'error', text: body.error || 'Ошибка импорта таблицы «МойКласс»' });
+    if (nonEmptyRows.length === 0 && !csvImportText.trim()) {
+      setBanner({
+        type: 'error',
+        text: 'Добавьте учеников в таблицу или загрузите файл перед сохранением в базу.',
+      });
       return;
     }
-    setCsvImportText('');
-    setMoyKlassRows([
-      {
-        child_name: '',
-        phone: '',
-        email: '',
-        max_contact: '',
-        age: '10',
-        parent_name: '',
-        remaining_lessons: '0',
-      },
-    ]);
-    setBanner({
-      type: 'success',
-      text: `Импортировано из таблицы «МойКласс» — семей: ${body.importedFamilies ?? 0}, учеников: ${body.importedChildren ?? 0}.`,
-    });
-    await loadDashboard();
+
+    setImportingMoyKlass(true);
+    try {
+      const payload =
+        nonEmptyRows.length > 0
+          ? { rows: nonEmptyRows, csv_text: csvImportText }
+          : { csv_text: csvImportText };
+
+      const res = await masterFetch('/api/master/import-csv', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const body = (await res.json()) as {
+        importedFamilies?: number;
+        importedChildren?: number;
+        importedLinks?: Array<{
+          family_id: number;
+          child_name: string;
+          parent_name: string;
+          phone: string;
+          access_token: string;
+        }>;
+        error?: string;
+      };
+      if (!res.ok) {
+        setBanner({ type: 'error', text: body.error || 'Ошибка импорта таблицы «МойКласс»' });
+        return;
+      }
+      setCsvImportText('');
+      setImportParseSummary(null);
+      setMoyKlassRows([createEmptyMoyKlassRow()]);
+      if (Array.isArray(body.importedLinks) && body.importedLinks.length > 0) {
+        setImportedStudentLinks(body.importedLinks);
+      }
+      setBanner({
+        type: 'success',
+        text: `Сохранено в базу SQLite — новых семей: ${body.importedFamilies ?? 0}, новых учеников: ${body.importedChildren ?? 0}. Для каждого создан личный кабинет с уникальной ссылкой.`,
+      });
+      await loadDashboard();
+    } catch {
+      setBanner({
+        type: 'error',
+        text: 'Ошибка сети при сохранении таблицы в базу. Попробуйте ещё раз.',
+      });
+    } finally {
+      setImportingMoyKlass(false);
+    }
   };
 
   const handleToggleReview = async (reviewId: number) => {
@@ -1251,6 +1591,26 @@ export const MasterPanelPage: React.FC<MasterPanelPageProps> = ({ onNavigate }) 
     setBanner({ type: 'success', text: 'Текст документа обновлён.' });
     await loadDashboard();
   };
+
+  const lessonCountByDate = useMemo(() => {
+    const counts: Record<string, number> = {};
+    for (const lesson of data?.lessons ?? []) {
+      if (lesson.is_canceled) continue;
+      const dk = toSurgutDateKey(lesson.start_time);
+      if (dk) {
+        counts[dk] = (counts[dk] ?? 0) + 1;
+      }
+    }
+    return counts;
+  }, [data?.lessons]);
+
+  const familyTokenById = useMemo(() => {
+    const map = new Map<number, string>();
+    for (const fam of data?.families ?? []) {
+      map.set(fam.id, fam.access_token);
+    }
+    return map;
+  }, [data?.families]);
 
   if (authenticated === null) {
     return (
@@ -1519,33 +1879,34 @@ export const MasterPanelPage: React.FC<MasterPanelPageProps> = ({ onNavigate }) 
                   </div>
 
                   {showCancelDateBox && (
-                    <div className="rounded-2xl border border-[#FECACA] bg-[#FEF2F2]/60 p-4">
-                      <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
+                    <div className="rounded-2xl border border-[#FECACA] bg-[#FEF2F2]/60 p-4 space-y-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
                         <div>
                           <div className="font-display text-sm font-semibold text-[#991B1B]">
                             Отменить все занятия за выбранную дату
                           </div>
                           <p className="mt-0.5 text-xs text-[#6B7280]">
-                            Все слоты за этот день будут отменены, записанным семьям придёт уведомление без списания. Остальное расписание сохранится.
+                            Выберите дату на календаре ниже: все слоты за этот день будут отменены,
+                            записанным семьям придёт уведомление без списания.
                           </p>
                         </div>
-                        <div className="flex flex-wrap items-center gap-2">
-                          <input
-                            type="date"
-                            value={cancelDateInput}
-                            onChange={(e) => setCancelDateInput(e.target.value)}
-                            className="min-h-[40px] rounded-xl border border-[#E5E7EB] bg-white px-3 text-sm tabular-nums focus:border-[#C86D2D] focus:outline-none"
-                          />
-                          <button
-                            type="button"
-                            disabled={!cancelDateInput}
-                            onClick={() => void handleCancelDate(cancelDateInput)}
-                            className="min-h-[40px] cursor-pointer rounded-xl bg-[#991B1B] px-4 text-xs font-semibold text-white hover:bg-[#7F1D1D] disabled:opacity-50"
-                          >
-                            Отменить дату
-                          </button>
-                        </div>
+                        <button
+                          type="button"
+                          disabled={!cancelDateInput}
+                          onClick={() => void handleCancelDate(cancelDateInput)}
+                          className="min-h-[40px] cursor-pointer rounded-xl bg-[#991B1B] px-4 text-xs font-semibold text-white hover:bg-[#7F1D1D] disabled:opacity-50"
+                        >
+                          {cancelDateInput ? `Отменить ${cancelDateInput}` : 'Выберите дату ниже'}
+                        </button>
                       </div>
+                      <MonthDateTimePicker
+                        mode="date"
+                        value={cancelDateInput}
+                        onChange={setCancelDateInput}
+                        lessonCountByDate={lessonCountByDate}
+                        label="Дата для отмены"
+                        compact
+                      />
                     </div>
                   )}
 
@@ -1613,16 +1974,13 @@ export const MasterPanelPage: React.FC<MasterPanelPageProps> = ({ onNavigate }) 
                             <option value="birthday">День рождения</option>
                           </select>
                         </div>
-                        <div>
-                          <label className="block text-xs font-medium text-[#6B7280]">
-                            Дата и время начала
-                          </label>
-                          <input
-                            type="datetime-local"
-                            required
+                        <div className="sm:col-span-2 lg:col-span-3">
+                          <MonthDateTimePicker
+                            mode="datetime"
                             value={lessonStart}
-                            onChange={(e) => setLessonStart(e.target.value)}
-                            className="mt-1 min-h-[44px] w-full rounded-xl border border-[#E5E7EB] bg-[#F9FAFB] px-3 text-sm tabular-nums focus:border-[#C86D2D] focus:bg-white focus:outline-none"
+                            onChange={setLessonStart}
+                            lessonCountByDate={lessonCountByDate}
+                            label="Дата и время начала (полный месяц с выделением выходных)"
                           />
                         </div>
                         <div>
@@ -1708,6 +2066,7 @@ export const MasterPanelPage: React.FC<MasterPanelPageProps> = ({ onNavigate }) 
                     <ScheduleCalendarView
                       lessons={data.lessons}
                       families={data.families}
+                      paidFamilyIds={paidFamilyIds}
                       onMarkStatus={handleMarkStatus}
                       onEnrollChild={handleEnrollChildByIds}
                       onConvertWaitlist={handleConvertWaitlist}
@@ -1719,7 +2078,46 @@ export const MasterPanelPage: React.FC<MasterPanelPageProps> = ({ onNavigate }) 
                     />
                   ) : (
                     <div className="space-y-4">
-                      {data.lessons.map((lesson) => {
+                      {/* Search bar across lessons & enrolled children */}
+                      <div className="rounded-2xl border border-[#E5E7EB] bg-white p-3.5 shadow-[0_1px_3px_rgba(0,0,0,0.04)]">
+                        <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+                          <div className="relative flex-1">
+                            <Search
+                              className="pointer-events-none absolute top-1/2 left-3.5 h-4 w-4 -translate-y-1/2 text-[#9CA3AF]"
+                              strokeWidth={1.75}
+                            />
+                            <input
+                              type="text"
+                              value={lessonListSearch}
+                              onChange={(e) => setLessonListSearch(e.target.value)}
+                              placeholder="Поиск занятия по фамилии/имени ребёнка, родителю, телефону или названию..."
+                              className="min-h-[42px] w-full rounded-xl border border-[#E5E7EB] bg-[#F9FAFB] pr-9 pl-10 text-sm text-[#111827] placeholder:text-[#9CA3AF] focus:border-[#C86D2D] focus:bg-white focus:outline-none"
+                            />
+                            {lessonListSearch && (
+                              <button
+                                type="button"
+                                onClick={() => setLessonListSearch('')}
+                                aria-label="Очистить поиск занятий"
+                                className="absolute top-1/2 right-2.5 inline-flex h-7 w-7 -translate-y-1/2 cursor-pointer items-center justify-center rounded-lg text-[#6B7280] hover:bg-[#F3F4F6] hover:text-[#111827]"
+                              >
+                                <X className="h-4 w-4" strokeWidth={1.75} />
+                              </button>
+                            )}
+                          </div>
+                          <span className="shrink-0 text-xs font-medium text-[#6B7280] tabular-nums">
+                            Занятий: <strong className="text-[#111827]">{filteredFlatLessons.length}</strong> из{' '}
+                            {data.lessons.length}
+                          </span>
+                        </div>
+                      </div>
+
+                      {filteredFlatLessons.length === 0 ? (
+                        <div className="rounded-2xl border border-dashed border-[#E5E7EB] bg-white p-8 text-center text-sm text-[#6B7280]">
+                          По запросу «{lessonListSearch}» занятия и записанные ученики не найдены.
+                        </div>
+                      ) : null}
+
+                      {filteredFlatLessons.map((lesson) => {
                       const isFull = lesson.free_spots === 0;
                       return (
                         <div
@@ -1828,6 +2226,21 @@ export const MasterPanelPage: React.FC<MasterPanelPageProps> = ({ onNavigate }) 
                                           Отработка
                                         </span>
                                       )}
+                                      {familyTokenById.get(b.family_id) && (
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            void handleCopyLink(
+                                              familyTokenById.get(b.family_id)!
+                                            )
+                                          }
+                                          title="Скопировать персональную ссылку ЛК ученика"
+                                          className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-[#E5E7EB] bg-white px-2 py-0.5 text-[11px] font-medium text-[#6B7280] hover:border-[#C86D2D] hover:text-[#C86D2D]"
+                                        >
+                                          <Copy className="h-3 w-3" strokeWidth={1.75} />
+                                          <span>Ссылка ЛК</span>
+                                        </button>
+                                      )}
                                     </div>
                                     <div className="mt-0.5 text-xs text-[#6B7280] tabular-nums">
                                       {b.parent_name} · {b.phone}
@@ -1928,26 +2341,27 @@ export const MasterPanelPage: React.FC<MasterPanelPageProps> = ({ onNavigate }) 
                             </div>
                           )}
 
-                          {/* Quick Manual Enroll (allowed even when group is full) */}
+                          {/* Quick Manual Enroll (searchable, active clients first, allowed even when group is full) */}
                           {lesson.is_canceled === 0 && (
                             <div className="mt-4 flex flex-wrap items-center gap-2 border-t border-[#F3F4F6] pt-3">
-                              <select
+                              <StudentEnrollPicker
+                                students={enrollableStudents}
                                 value={enrollChildMap[lesson.id] ?? ''}
-                                onChange={(e) =>
+                                onChange={(childId) =>
                                   setEnrollChildMap((prev) => ({
                                     ...prev,
-                                    [lesson.id]: e.target.value,
+                                    [lesson.id]: childId,
                                   }))
                                 }
-                                className="min-h-[44px] flex-1 rounded-xl border border-[#E5E7EB] bg-[#F9FAFB] px-3 text-sm focus:border-[#C86D2D] focus:outline-none sm:max-w-xs"
-                              >
-                                <option value="">Записать ученика...</option>
-                                {allChildrenFlat.map((c) => (
-                                  <option key={c.id} value={c.id}>
-                                    {c.name} ({c.parent_name})
-                                  </option>
-                                ))}
-                              </select>
+                                alreadyBookedChildIds={
+                                  new Set(
+                                    lesson.bookings
+                                      .filter((b) => b.status === 'booked' || b.status === 'attended')
+                                      .map((b) => b.child_id)
+                                  )
+                                }
+                                placeholder="Записать ученика (поиск)..."
+                              />
                               <button
                                 type="button"
                                 onClick={() => void handleMasterEnroll(lesson.id)}
@@ -1965,17 +2379,48 @@ export const MasterPanelPage: React.FC<MasterPanelPageProps> = ({ onNavigate }) 
 
                   {/* Attendance History Log */}
                   <div className="rounded-2xl border border-[#E5E7EB] bg-white shadow-[0_1px_3px_rgba(0,0,0,0.04)]">
-                    <div className="flex items-center gap-2 border-b border-[#E5E7EB] px-5 py-4">
-                      <History className="h-4 w-4 text-[#C86D2D]" strokeWidth={1.5} />
-                      <h3 className="font-display text-base font-semibold text-[#111827]">
-                        История изменений отметок посещаемости
-                      </h3>
+                    <div className="flex flex-col justify-between gap-3 border-b border-[#E5E7EB] px-5 py-4 sm:flex-row sm:items-center">
+                      <div className="flex items-center gap-2">
+                        <History className="h-4 w-4 text-[#C86D2D]" strokeWidth={1.5} />
+                        <h3 className="font-display text-base font-semibold text-[#111827]">
+                          История изменений отметок посещаемости
+                        </h3>
+                      </div>
+                      {data.attendance_logs.length > 0 && (
+                        <div className="relative w-full sm:w-72">
+                          <Search
+                            className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-[#9CA3AF]"
+                            strokeWidth={1.75}
+                          />
+                          <input
+                            type="text"
+                            value={attendanceLogSearch}
+                            onChange={(e) => setAttendanceLogSearch(e.target.value)}
+                            placeholder="Поиск по ученику, занятию, комментарию..."
+                            className="min-h-[38px] w-full rounded-xl border border-[#E5E7EB] bg-[#F9FAFB] pr-8 pl-9 text-xs text-[#111827] placeholder:text-[#9CA3AF] focus:border-[#C86D2D] focus:bg-white focus:outline-none"
+                          />
+                          {attendanceLogSearch && (
+                            <button
+                              type="button"
+                              onClick={() => setAttendanceLogSearch('')}
+                              aria-label="Очистить поиск истории"
+                              className="absolute top-1/2 right-2 inline-flex h-6 w-6 -translate-y-1/2 cursor-pointer items-center justify-center rounded text-[#6B7280] hover:bg-[#E5E7EB]"
+                            >
+                              <X className="h-3.5 w-3.5" strokeWidth={1.75} />
+                            </button>
+                          )}
+                        </div>
+                      )}
                     </div>
                     {data.attendance_logs.length === 0 ? (
                       <div className="p-6 text-sm text-[#6B7280]">Изменений пока не было.</div>
+                    ) : filteredAttendanceLogs.length === 0 ? (
+                      <div className="p-6 text-sm text-[#6B7280]">
+                        По запросу «{attendanceLogSearch}» записей в истории не найдено.
+                      </div>
                     ) : (
                       <div className="divide-y divide-[#F3F4F6]">
-                        {data.attendance_logs.slice(0, 15).map((log) => (
+                        {filteredAttendanceLogs.map((log) => (
                           <div
                             key={log.id}
                             className="flex flex-wrap items-center justify-between gap-2 px-5 py-3 text-xs"
@@ -2016,6 +2461,7 @@ export const MasterPanelPage: React.FC<MasterPanelPageProps> = ({ onNavigate }) 
                   <SchoolJournalGrid
                     lessons={data.lessons}
                     families={data.families}
+                    paidFamilyIds={paidFamilyIds}
                     onMarkStatus={handleMarkStatus}
                     onEnrollChild={handleEnrollChildByIds}
                     onSelectStudent={openStudentCard}
@@ -2336,8 +2782,134 @@ export const MasterPanelPage: React.FC<MasterPanelPageProps> = ({ onNavigate }) 
                     </form>
                   )}
 
+                  {/* Search, Quick Filters & Sort Bar for Families & Children */}
+                  <div className="rounded-2xl border border-[#E5E7EB] bg-white p-4 shadow-[0_1px_3px_rgba(0,0,0,0.04)]">
+                    <div className="flex flex-col gap-3 lg:flex-row lg:items-center">
+                      <div className="relative flex-1">
+                        <Search
+                          className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-[#9CA3AF]"
+                          strokeWidth={1.75}
+                        />
+                        <input
+                          type="text"
+                          value={familySearchQuery}
+                          onChange={(e) => setFamilySearchQuery(e.target.value)}
+                          placeholder="Поиск по фамилии, имени ребёнка или родителя, телефону, VK, почте, заметке..."
+                          className="min-h-[44px] w-full rounded-xl border border-[#E5E7EB] bg-[#F9FAFB] pl-10 pr-10 text-sm text-[#111827] placeholder:text-[#9CA3AF] focus:border-[#C86D2D] focus:bg-white focus:outline-none"
+                        />
+                        {familySearchQuery && (
+                          <button
+                            type="button"
+                            onClick={() => setFamilySearchQuery('')}
+                            aria-label="Очистить поиск"
+                            className="absolute right-2.5 top-1/2 inline-flex h-7 w-7 -translate-y-1/2 cursor-pointer items-center justify-center rounded-lg text-[#6B7280] hover:bg-[#E5E7EB] hover:text-[#111827]"
+                          >
+                            <X className="h-4 w-4" strokeWidth={1.75} />
+                          </button>
+                        )}
+                      </div>
+
+                      <div className="flex shrink-0 items-center gap-2">
+                        <label htmlFor="family-sort-select" className="text-xs font-medium text-[#6B7280]">
+                          Сортировка:
+                        </label>
+                        <select
+                          id="family-sort-select"
+                          value={familySortBy}
+                          onChange={(e) =>
+                            setFamilySortBy(e.target.value as 'alpha' | 'newest' | 'lessons')
+                          }
+                          className="min-h-[44px] cursor-pointer rounded-xl border border-[#E5E7EB] bg-[#F9FAFB] px-3 text-xs font-medium text-[#111827] focus:border-[#C86D2D] focus:bg-white focus:outline-none"
+                        >
+                          <option value="alpha">По алфавиту (А–Я)</option>
+                          <option value="newest">Сначала новые</option>
+                          <option value="lessons">По остатку занятий</option>
+                        </select>
+                      </div>
+                    </div>
+
+                    <div className="mt-3 flex flex-wrap items-center justify-between gap-2.5 border-t border-[#F3F4F6] pt-3">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {(
+                          [
+                            { id: 'all', label: 'Все', count: familyFilterStats.totalFamilies },
+                            {
+                              id: 'has_lessons',
+                              label: 'С занятиями',
+                              count: familyFilterStats.hasLessons,
+                            },
+                            {
+                              id: 'needs_renewal',
+                              label: 'Нужно продлить',
+                              count: familyFilterStats.needsRenewal,
+                            },
+                            {
+                              id: 'incomplete',
+                              label: 'Неполный профиль',
+                              count: familyFilterStats.incomplete,
+                            },
+                          ] as const
+                        ).map((tab) => {
+                          const isActive = familyQuickFilter === tab.id;
+                          return (
+                            <button
+                              key={tab.id}
+                              type="button"
+                              onClick={() => setFamilyQuickFilter(tab.id)}
+                              className={`inline-flex min-h-[34px] cursor-pointer items-center gap-1.5 rounded-lg border px-3 text-xs font-medium transition-colors ${
+                                isActive
+                                  ? 'border-[#C86D2D] bg-[#FDF4ED] text-[#9A3412]'
+                                  : 'border-[#E5E7EB] bg-[#F9FAFB] text-[#4B5563] hover:bg-[#F3F4F6]'
+                              }`}
+                            >
+                              <span>{tab.label}</span>
+                              <span
+                                className={`tabular-nums text-[11px] ${
+                                  isActive ? 'text-[#C86D2D]' : 'text-[#9CA3AF]'
+                                }`}
+                              >
+                                {tab.count}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+
+                      <div className="text-xs text-[#6B7280] tabular-nums">
+                        Найдено:{' '}
+                        <span className="font-semibold text-[#111827]">
+                          {filteredFamilies.length}
+                        </span>{' '}
+                        из {familyFilterStats.totalFamilies} семей (всего детей:{' '}
+                        {familyFilterStats.totalChildren})
+                      </div>
+                    </div>
+                  </div>
+
                   <div className="space-y-4">
-                    {data.families.map((family) => (
+                    {filteredFamilies.length === 0 ? (
+                      <div className="rounded-2xl border border-[#E5E7EB] bg-white p-8 text-center shadow-[0_1px_3px_rgba(0,0,0,0.04)]">
+                        <div className="font-display text-base font-semibold text-[#111827]">
+                          Никого не найдено
+                        </div>
+                        <p className="mt-1 text-xs text-[#6B7280]">
+                          Попробуйте изменить запрос (фамилию, имя, последние цифры телефона или VK) либо сбросьте фильтры.
+                        </p>
+                        {(familySearchQuery || familyQuickFilter !== 'all') && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setFamilySearchQuery('');
+                              setFamilyQuickFilter('all');
+                            }}
+                            className="mt-3 inline-flex min-h-[40px] cursor-pointer items-center gap-1.5 rounded-xl border border-[#E5E7EB] bg-[#F9FAFB] px-4 text-xs font-medium text-[#111827] hover:bg-[#F3F4F6]"
+                          >
+                            Сбросить поиск и фильтры
+                          </button>
+                        )}
+                      </div>
+                    ) : (
+                      filteredFamilies.slice(0, familiesVisibleLimit).map((family) => (
                       <div
                         key={family.id}
                         className="rounded-2xl border border-[#E5E7EB] bg-white p-5 shadow-[0_1px_3px_rgba(0,0,0,0.04)]"
@@ -2350,8 +2922,15 @@ export const MasterPanelPage: React.FC<MasterPanelPageProps> = ({ onNavigate }) 
                                 onClick={() => openStudentCard(family.id, family.children[0]?.id)}
                                 className="cursor-pointer text-left font-display text-lg font-semibold text-[#111827] underline decoration-[#C86D2D]/40 underline-offset-2 hover:text-[#C86D2D]"
                               >
-                                {family.parent_name}
+                                {family.parent_name ||
+                                  family.children[0]?.name ||
+                                  'Родитель не указан'}
                               </button>
+                              {!family.parent_name.trim() && (
+                                <span className="rounded-lg bg-[#FEF3C7] px-2 py-0.5 text-[11px] font-semibold text-[#92400E]">
+                                  Нет ФИО родителя
+                                </span>
+                              )}
                               {family.needs_renewal && (
                                 <span className="rounded-lg bg-[#FFFBEB] px-2.5 py-0.5 text-xs font-semibold text-[#92400E]">
                                   Напомнить о продлении
@@ -2359,8 +2938,9 @@ export const MasterPanelPage: React.FC<MasterPanelPageProps> = ({ onNavigate }) 
                               )}
                             </div>
                             <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-[#6B7280] tabular-nums">
-                              <span>{family.phone}</span>
+                              <span>{family.phone || 'Телефон не указан'}</span>
                               {family.email && <span>· Почта: {family.email}</span>}
+                              {family.vk_contact && <span>· ВК: {family.vk_contact}</span>}
                               {family.max_contact && <span>· MAX: {family.max_contact}</span>}
                             </div>
 
@@ -2371,9 +2951,15 @@ export const MasterPanelPage: React.FC<MasterPanelPageProps> = ({ onNavigate }) 
                                   key={c.id}
                                   type="button"
                                   onClick={() => openStudentCard(family.id, c.id)}
+                                  title={c.notes || undefined}
                                   className="cursor-pointer rounded-lg border border-[#E5E7EB] bg-[#F9FAFB] px-2.5 py-1 text-xs font-medium text-[#111827] hover:border-[#C86D2D] hover:bg-[#FDF4ED] hover:text-[#C86D2D]"
                                 >
-                                  {c.name}, {pluralizeYears(c.age)}
+                                  {c.name}
+                                  {c.age !== null
+                                    ? `, ${pluralizeYears(c.age)}`
+                                    : c.birth_date
+                                      ? `, ДР ${formatBirthDateRu(c.birth_date)}`
+                                      : ''}
                                 </button>
                               ))}
                               <button
@@ -2626,7 +3212,27 @@ export const MasterPanelPage: React.FC<MasterPanelPageProps> = ({ onNavigate }) 
                           )}
                         </div>
                       </div>
-                    ))}
+                    ))
+                    )}
+
+                    {filteredFamilies.length > familiesVisibleLimit && (
+                      <div className="flex flex-wrap items-center justify-center gap-2.5 pt-2">
+                        <button
+                          type="button"
+                          onClick={() => setFamiliesVisibleLimit((prev) => prev + 30)}
+                          className="inline-flex min-h-[44px] cursor-pointer items-center gap-2 rounded-xl border border-[#E5E7EB] bg-white px-5 text-sm font-medium text-[#111827] shadow-sm hover:bg-[#F9FAFB]"
+                        >
+                          Показать ещё 30 (осталось {filteredFamilies.length - familiesVisibleLimit})
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setFamiliesVisibleLimit(filteredFamilies.length)}
+                          className="inline-flex min-h-[44px] cursor-pointer items-center gap-2 rounded-xl border border-[#E5E7EB] bg-[#F9FAFB] px-4 text-xs font-medium text-[#6B7280] hover:bg-[#F3F4F6] hover:text-[#111827]"
+                        >
+                          Показать всех ({filteredFamilies.length})
+                        </button>
+                      </div>
+                    )}
                   </div>
                 </motion.div>
               )}
@@ -2651,18 +3257,16 @@ export const MasterPanelPage: React.FC<MasterPanelPageProps> = ({ onNavigate }) 
                     </h2>
                     <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
                       <div>
-                        <label className="block text-xs font-medium text-[#6B7280]">Семья</label>
-                        <select
+                        <label className="block text-xs font-medium text-[#6B7280]">
+                          Семья или ребёнок
+                        </label>
+                        <FamilySearchPicker
+                          families={data.families}
+                          activeFamilyIds={activeFamilyIds}
                           value={payFamilyId}
-                          onChange={(e) => setPayFamilyId(e.target.value)}
-                          className="mt-1 min-h-[44px] w-full rounded-xl border border-[#E5E7EB] bg-[#F9FAFB] px-3 text-sm focus:border-[#C86D2D] focus:outline-none"
-                        >
-                          {data.families.map((f) => (
-                            <option key={f.id} value={f.id}>
-                              {f.parent_name}
-                            </option>
-                          ))}
-                        </select>
+                          onChange={(familyId) => setPayFamilyId(familyId)}
+                          placeholder="Поиск семьи или ребёнка..."
+                        />
                       </div>
 
                       <div>
@@ -2778,9 +3382,96 @@ export const MasterPanelPage: React.FC<MasterPanelPageProps> = ({ onNavigate }) 
                     )}
                   </form>
 
+                  {/* Search & Filter Bar for Payments and "Мой налог" Receipts */}
+                  <div className="rounded-2xl border border-[#E5E7EB] bg-white p-4 shadow-[0_1px_3px_rgba(0,0,0,0.04)]">
+                    <div className="flex flex-col gap-3 sm:flex-row sm:items-center">
+                      <div className="relative flex-1">
+                        <Search
+                          className="pointer-events-none absolute top-1/2 left-3.5 h-4 w-4 -translate-y-1/2 text-[#9CA3AF]"
+                          strokeWidth={1.75}
+                        />
+                        <input
+                          type="text"
+                          value={paymentSearchQuery}
+                          onChange={(e) => setPaymentSearchQuery(e.target.value)}
+                          placeholder="Поиск оплаты и чека по фамилии/имени ребёнка, родителю, телефону, сумме..."
+                          className="min-h-[42px] w-full rounded-xl border border-[#E5E7EB] bg-[#F9FAFB] pr-9 pl-10 text-sm text-[#111827] placeholder:text-[#9CA3AF] focus:border-[#C86D2D] focus:bg-white focus:outline-none"
+                        />
+                        {paymentSearchQuery && (
+                          <button
+                            type="button"
+                            onClick={() => setPaymentSearchQuery('')}
+                            aria-label="Очистить поиск оплат"
+                            className="absolute top-1/2 right-2.5 inline-flex h-7 w-7 -translate-y-1/2 cursor-pointer items-center justify-center rounded-lg text-[#6B7280] hover:bg-[#F3F4F6] hover:text-[#111827]"
+                          >
+                            <X className="h-4 w-4" strokeWidth={1.75} />
+                          </button>
+                        )}
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {(
+                          [
+                            { id: 'all', label: `Все (${data.payments.length})` },
+                            {
+                              id: 'missing',
+                              label: `Без чека (${
+                                data.payments.filter(
+                                  (p) =>
+                                    p.status === 'succeeded' &&
+                                    !(
+                                      (p.receipt_url && isSafeReceiptUrl(p.receipt_url)) ||
+                                      p.has_receipt_file === 1
+                                    )
+                                ).length
+                              })`,
+                            },
+                            {
+                              id: 'attached',
+                              label: `С чеком (${
+                                data.payments.filter(
+                                  (p) =>
+                                    (p.receipt_url && isSafeReceiptUrl(p.receipt_url)) ||
+                                    p.has_receipt_file === 1
+                                ).length
+                              })`,
+                            },
+                          ] as const
+                        ).map((tab) => (
+                          <button
+                            key={tab.id}
+                            type="button"
+                            onClick={() => setPaymentReceiptFilter(tab.id)}
+                            className={`cursor-pointer rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors tabular-nums ${
+                              paymentReceiptFilter === tab.id
+                                ? 'border-[#C86D2D] bg-[#FDF4ED] text-[#C86D2D]'
+                                : 'border-[#E5E7EB] bg-white text-[#6B7280] hover:bg-[#F9FAFB] hover:text-[#111827]'
+                            }`}
+                          >
+                            {tab.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+
                   {/* Payments Table / Cards with "Мой налог" receipts */}
                   <div className="space-y-3">
-                    {data.payments.map((p) => (
+                    {filteredPayments.length === 0 ? (
+                      <div className="rounded-2xl border border-dashed border-[#E5E7EB] bg-white p-8 text-center text-sm text-[#6B7280]">
+                        {data.payments.length === 0
+                          ? 'Оплат пока нет.'
+                          : 'Оплаты и чеки по вашему запросу не найдены.'}
+                      </div>
+                    ) : null}
+                    {filteredPayments.map((p) => {
+                      const paymentFamily =
+                        typeof p.family_id === 'number' ? familyById.get(p.family_id) : undefined;
+                      const paymentKids = paymentFamily?.children
+                        .map((c) => c.name)
+                        .filter(Boolean)
+                        .join(', ');
+                      return (
                       <div
                         key={p.id}
                         className="rounded-2xl border border-[#E5E7EB] bg-white p-5 shadow-[0_1px_3px_rgba(0,0,0,0.04)]"
@@ -2799,7 +3490,9 @@ export const MasterPanelPage: React.FC<MasterPanelPageProps> = ({ onNavigate }) 
                                 {paymentStatusLabel(p.status)}
                               </span>
                               <span className="text-xs text-[#6B7280]">
-                                {p.parent_name} · {paymentMethodLabel(p.payment_method)}
+                                {p.parent_name || 'Родитель не указан'}
+                                {paymentKids ? ` (${paymentKids})` : ''} ·{' '}
+                                {paymentMethodLabel(p.payment_method)}
                               </span>
                             </div>
                             <div className="mt-1 text-xs text-[#6B7280] tabular-nums">
@@ -2808,6 +3501,7 @@ export const MasterPanelPage: React.FC<MasterPanelPageProps> = ({ onNavigate }) 
                                   ? pluralizeLessons(p.lessons_count)
                                   : 'Пополнение денежного баланса')}{' '}
                               · {formatDateTimeRu(p.paid_at || p.created_at)}
+                              {p.phone ? ` · ${p.phone}` : ''}
                             </div>
                           </div>
 
@@ -2897,7 +3591,8 @@ export const MasterPanelPage: React.FC<MasterPanelPageProps> = ({ onNavigate }) 
                           </div>
                         )}
                       </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 </motion.div>
               )}
@@ -3468,37 +4163,89 @@ export const MasterPanelPage: React.FC<MasterPanelPageProps> = ({ onNavigate }) 
                           <div className="flex items-center gap-2">
                             <FileSpreadsheet className="h-4 w-4 text-[#C86D2D]" strokeWidth={1.75} />
                             <h3 className="font-display text-base font-semibold text-[#111827]">
-                              Импорт учеников из «МойКласс» (формат таблицы)
+                              Импорт учеников из «МойКласс» (Excel / CSV / таблица)
                             </h3>
                           </div>
                           <p className="mt-1 text-xs text-[#6B7280]">
-                            Заполните строки прямо в таблице, загрузите файл выгрузки CSV/TSV из
-                            «МойКласс» или вставьте скопированные ячейки из Excel / таблицы «МойКласс».
+                            Загрузите выгрузку Excel (.xlsx / .xls) или CSV/TSV из «МойКласс» либо
+                            вставьте скопированные ячейки ниже. Умный парсер сам определит колонки
+                            (ФИО, родитель, дата рождения/возраст, телефон, ВК, Email), проигнорирует
+                            служебные поля и создаст личный кабинет с уникальной ссылкой для каждого
+                            ученика.
                           </p>
                         </div>
 
-                        <label className="inline-flex min-h-[38px] cursor-pointer items-center gap-1.5 rounded-xl border border-[#E5E7EB] bg-[#F9FAFB] px-3 text-xs font-medium text-[#111827] hover:bg-[#F3F4F6]">
-                          <Upload className="h-3.5 w-3.5 text-[#C86D2D]" strokeWidth={1.75} />
-                          <span>Загрузить файл таблицы (.csv / .tsv)</span>
+                        <label
+                          className={`inline-flex min-h-[38px] cursor-pointer items-center gap-1.5 rounded-xl border border-[#C86D2D]/40 bg-[#FDF4ED] px-3.5 text-xs font-semibold text-[#C86D2D] hover:bg-[#FCE8D8] ${
+                            uploadingImportFile ? 'pointer-events-none opacity-60' : ''
+                          }`}
+                        >
+                          <Upload className="h-3.5 w-3.5" strokeWidth={1.75} />
+                          <span>
+                            {uploadingImportFile
+                              ? 'Чтение таблицы...'
+                              : 'Загрузить файл (.xlsx / .xls / .csv / .tsv)'}
+                          </span>
                           <input
                             type="file"
-                            accept=".csv,.tsv,.txt"
+                            accept=".xlsx,.xls,.csv,.tsv,.txt"
                             className="hidden"
                             onChange={(e) => {
                               const file = e.target.files?.[0];
                               if (!file) return;
-                              const reader = new FileReader();
-                              reader.onload = () => {
-                                const text = String(reader.result ?? '');
-                                setCsvImportText(text);
-                                parseTableTextIntoRows(text);
-                              };
-                              reader.readAsText(file, 'utf-8');
+                              void handleUploadSpreadsheetFile(file);
                               e.target.value = '';
                             }}
                           />
                         </label>
                       </div>
+
+                      {importParseSummary && (
+                        <div className="mt-3 rounded-xl border border-[#F59E0B]/40 bg-[#FFFBEB] px-3.5 py-3 text-xs text-[#374151]">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div>
+                              <div className="font-semibold text-[#111827]">
+                                {importParseSummary.fileName} — распознано строк:{' '}
+                                {importParseSummary.totalRows}
+                              </div>
+                              <div className="mt-0.5 text-[11px] font-medium text-[#B45309]">
+                                Предпросмотр: данные ещё не записаны в базу SQLite. Нажмите кнопку
+                                «Сохранить в базу», чтобы закрепить импорт.
+                              </div>
+                            </div>
+                            <div className="flex flex-wrap items-center gap-2">
+                              <button
+                                type="submit"
+                                disabled={importingMoyKlass}
+                                className="inline-flex min-h-[36px] cursor-pointer items-center gap-1.5 rounded-xl bg-[#C86D2D] px-3.5 text-xs font-semibold text-white shadow-sm hover:bg-[#B05B20] disabled:cursor-not-allowed disabled:opacity-60"
+                              >
+                                <FileSpreadsheet className="h-3.5 w-3.5" strokeWidth={1.75} />
+                                {importingMoyKlass
+                                  ? 'Сохранение в базу...'
+                                  : `Сохранить в базу (${moyKlassRows.filter((r) => r.child_name.trim() !== '' || r.parent_name.trim() !== '').length})`}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setImportParseSummary(null)}
+                                className="cursor-pointer text-[11px] font-medium text-[#6B7280] hover:text-[#111827]"
+                              >
+                                Скрыть сводку
+                              </button>
+                            </div>
+                          </div>
+                          {importParseSummary.detectedColumns.length > 0 && (
+                            <div className="mt-1.5 text-[11px] text-[#065F46]">
+                              Распознаны колонки: {importParseSummary.detectedColumns.join(', ')}
+                            </div>
+                          )}
+                          {importParseSummary.ignoredColumns.length > 0 && (
+                            <div className="mt-0.5 text-[11px] text-[#6B7280]">
+                              Служебные колонки проигнорированы:{' '}
+                              {importParseSummary.ignoredColumns.join(', ')}
+                            </div>
+                          )}
+                        </div>
+                      )}
 
                       {/* Paste from Excel / MoyKlass helper */}
                       <div className="mt-3">
@@ -3512,28 +4259,60 @@ export const MasterPanelPage: React.FC<MasterPanelPageProps> = ({ onNavigate }) 
                               parseTableTextIntoRows(val);
                             }
                           }}
-                          placeholder="Вставьте сюда скопированные строки из таблицы «МойКласс» или Excel (ФИО, Телефон, Почта, MAX, Возраст / Дата рождения, Остаток) — они автоматически разложатся по колонкам ниже..."
+                          placeholder="Или вставьте скопированные строки из Excel / «МойКласс» — колонки распознаются автоматически, телефоны 79XXXXXXXXX преобразуются в +7 (9XX) XXX-XX-XX, возраст из имени («Максим 13л») извлекается сам..."
                           className="w-full rounded-xl border border-[#E5E7EB] bg-[#F9FAFB] p-2.5 text-xs text-[#111827] focus:border-[#C86D2D] focus:bg-white focus:outline-none"
                         />
                       </div>
 
+                      {moyKlassRows.length > 5 && (
+                        <div className="mt-3 flex flex-wrap items-center gap-2">
+                          <div className="relative flex-1">
+                            <Search
+                              className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-[#9CA3AF]"
+                              strokeWidth={1.75}
+                            />
+                            <input
+                              type="text"
+                              value={importPreviewSearch}
+                              onChange={(e) => setImportPreviewSearch(e.target.value)}
+                              placeholder="Поиск в загруженной таблице (фамилия, имя, родитель, телефон, ВК)..."
+                              className="min-h-[38px] w-full rounded-xl border border-[#E5E7EB] bg-[#F9FAFB] pr-8 pl-9 text-xs text-[#111827] focus:border-[#C86D2D] focus:bg-white focus:outline-none"
+                            />
+                            {importPreviewSearch && (
+                              <button
+                                type="button"
+                                onClick={() => setImportPreviewSearch('')}
+                                aria-label="Очистить поиск в таблице"
+                                className="absolute top-1/2 right-2 inline-flex h-6 w-6 -translate-y-1/2 cursor-pointer items-center justify-center rounded text-[#6B7280] hover:bg-[#E5E7EB]"
+                              >
+                                <X className="h-3.5 w-3.5" strokeWidth={1.75} />
+                              </button>
+                            )}
+                          </div>
+                          <span className="text-[11px] font-medium text-[#6B7280] tabular-nums">
+                            Показано {filteredMoyKlassEntries.length} из {moyKlassRows.length}
+                          </span>
+                        </div>
+                      )}
+
                       {/* Interactive Table */}
-                      <div className="mt-3 overflow-x-auto rounded-xl border border-[#E5E7EB]">
-                        <table className="w-full min-w-[680px] border-collapse text-left text-xs">
-                          <thead>
+                      <div className="mt-3 max-h-[420px] overflow-auto rounded-xl border border-[#E5E7EB]">
+                        <table className="w-full min-w-[820px] border-collapse text-left text-xs">
+                          <thead className="sticky top-0 z-10 bg-[#F9FAFB]">
                             <tr className="border-b border-[#E5E7EB] bg-[#F9FAFB] text-[11px] font-semibold text-[#374151]">
-                              <th className="px-2.5 py-2">ФИО ученика *</th>
-                              <th className="px-2.5 py-2">Телефон</th>
-                              <th className="px-2.5 py-2">Почта (Email)</th>
-                              <th className="px-2.5 py-2">Мессенджер MAX</th>
-                              <th className="w-28 px-2.5 py-2">Возраст / ДР</th>
-                              <th className="px-2.5 py-2">Родитель (опц.)</th>
+                              <th className="px-2.5 py-2">ФИО ребёнка *</th>
+                              <th className="px-2.5 py-2">ФИО родителя</th>
+                              <th className="w-36 px-2.5 py-2">ДР / Возраст</th>
+                              <th className="w-40 px-2.5 py-2">Телефон</th>
+                              <th className="px-2.5 py-2">ВК (ссылка / ID)</th>
+                              <th className="px-2.5 py-2">Email</th>
+                              <th className="px-2.5 py-2">MAX</th>
                               <th className="w-20 px-2.5 py-2">Занятий</th>
                               <th className="w-9 px-2 py-2 text-center" aria-label="Удалить" />
                             </tr>
                           </thead>
                           <tbody className="divide-y divide-[#F3F4F6] bg-white">
-                            {moyKlassRows.map((row, idx) => (
+                            {filteredMoyKlassEntries.map(({ row, idx }) => (
                               <tr key={idx}>
                                 <td className="p-1.5">
                                   <input
@@ -3547,8 +4326,54 @@ export const MasterPanelPage: React.FC<MasterPanelPageProps> = ({ onNavigate }) 
                                         )
                                       );
                                     }}
-                                    placeholder="Иван Петров"
+                                    placeholder="Максим"
                                     className="min-h-[36px] w-full rounded-lg border border-[#E5E7EB] bg-[#F9FAFB] px-2.5 text-xs focus:border-[#C86D2D] focus:bg-white focus:outline-none"
+                                  />
+                                  {(row.responsible_master || row.lead_source) && (
+                                    <div className="mt-1 flex flex-wrap gap-1 text-[10px] text-[#6B7280]">
+                                      {row.responsible_master && (
+                                        <span className="rounded bg-[#F3F4F6] px-1.5 py-0.5">
+                                          Мастер: {row.responsible_master}
+                                        </span>
+                                      )}
+                                      {row.lead_source && (
+                                        <span className="rounded bg-[#FEF3C7] px-1.5 py-0.5 text-[#92400E]">
+                                          Источник: {row.lead_source}
+                                        </span>
+                                      )}
+                                    </div>
+                                  )}
+                                </td>
+                                <td className="p-1.5">
+                                  <input
+                                    type="text"
+                                    value={row.parent_name}
+                                    onChange={(e) => {
+                                      const val = e.target.value;
+                                      setMoyKlassRows((prev) =>
+                                        prev.map((r, i) =>
+                                          i === idx ? { ...r, parent_name: val } : r
+                                        )
+                                      );
+                                    }}
+                                    placeholder="Если не указан — пусто"
+                                    className="min-h-[36px] w-full rounded-lg border border-[#E5E7EB] bg-[#F9FAFB] px-2.5 text-xs focus:border-[#C86D2D] focus:bg-white focus:outline-none"
+                                  />
+                                </td>
+                                <td className="p-1.5">
+                                  <input
+                                    type="text"
+                                    value={row.birth_date ? formatBirthDateRu(row.birth_date) : row.age}
+                                    onChange={(e) => {
+                                      const val = e.target.value;
+                                      setMoyKlassRows((prev) =>
+                                        prev.map((r, i) =>
+                                          i === idx ? { ...r, birth_date: '', age: val } : r
+                                        )
+                                      );
+                                    }}
+                                    placeholder="15.05.2016 или 10"
+                                    className="min-h-[36px] w-full rounded-lg border border-[#E5E7EB] bg-[#F9FAFB] px-2 text-xs tabular-nums focus:border-[#C86D2D] focus:bg-white focus:outline-none"
                                   />
                                 </td>
                                 <td className="p-1.5">
@@ -3562,6 +4387,22 @@ export const MasterPanelPage: React.FC<MasterPanelPageProps> = ({ onNavigate }) 
                                       );
                                     }}
                                     placeholder="+7 (922) 000-00-00"
+                                    className="min-h-[36px] w-full rounded-lg border border-[#E5E7EB] bg-[#F9FAFB] px-2.5 text-xs tabular-nums focus:border-[#C86D2D] focus:bg-white focus:outline-none"
+                                  />
+                                </td>
+                                <td className="p-1.5">
+                                  <input
+                                    type="text"
+                                    value={row.vk_contact}
+                                    onChange={(e) => {
+                                      const val = e.target.value;
+                                      setMoyKlassRows((prev) =>
+                                        prev.map((r, i) =>
+                                          i === idx ? { ...r, vk_contact: val } : r
+                                        )
+                                      );
+                                    }}
+                                    placeholder="vk.com/id..."
                                     className="min-h-[36px] w-full rounded-lg border border-[#E5E7EB] bg-[#F9FAFB] px-2.5 text-xs focus:border-[#C86D2D] focus:bg-white focus:outline-none"
                                   />
                                 </td>
@@ -3591,37 +4432,7 @@ export const MasterPanelPage: React.FC<MasterPanelPageProps> = ({ onNavigate }) 
                                         )
                                       );
                                     }}
-                                    placeholder="@max_nick"
-                                    className="min-h-[36px] w-full rounded-lg border border-[#E5E7EB] bg-[#F9FAFB] px-2.5 text-xs focus:border-[#C86D2D] focus:bg-white focus:outline-none"
-                                  />
-                                </td>
-                                <td className="p-1.5">
-                                  <input
-                                    type="text"
-                                    value={row.age}
-                                    onChange={(e) => {
-                                      const val = e.target.value;
-                                      setMoyKlassRows((prev) =>
-                                        prev.map((r, i) => (i === idx ? { ...r, age: val } : r))
-                                      );
-                                    }}
-                                    placeholder="10 или 15.05.2016"
-                                    className="min-h-[36px] w-full rounded-lg border border-[#E5E7EB] bg-[#F9FAFB] px-2 text-xs tabular-nums focus:border-[#C86D2D] focus:bg-white focus:outline-none"
-                                  />
-                                </td>
-                                <td className="p-1.5">
-                                  <input
-                                    type="text"
-                                    value={row.parent_name}
-                                    onChange={(e) => {
-                                      const val = e.target.value;
-                                      setMoyKlassRows((prev) =>
-                                        prev.map((r, i) =>
-                                          i === idx ? { ...r, parent_name: val } : r
-                                        )
-                                      );
-                                    }}
-                                    placeholder="ФИО родителя"
+                                    placeholder="@max"
                                     className="min-h-[36px] w-full rounded-lg border border-[#E5E7EB] bg-[#F9FAFB] px-2.5 text-xs focus:border-[#C86D2D] focus:bg-white focus:outline-none"
                                   />
                                 </td>
@@ -3649,17 +4460,7 @@ export const MasterPanelPage: React.FC<MasterPanelPageProps> = ({ onNavigate }) 
                                       setMoyKlassRows((prev) =>
                                         prev.length > 1
                                           ? prev.filter((_, i) => i !== idx)
-                                          : [
-                                              {
-                                                child_name: '',
-                                                phone: '',
-                                                email: '',
-                                                max_contact: '',
-                                                age: '10',
-                                                parent_name: '',
-                                                remaining_lessons: '0',
-                                              },
-                                            ]
+                                          : [createEmptyMoyKlassRow()]
                                       )
                                     }
                                     aria-label="Удалить строку"
@@ -3675,36 +4476,150 @@ export const MasterPanelPage: React.FC<MasterPanelPageProps> = ({ onNavigate }) 
                       </div>
 
                       <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setMoyKlassRows((prev) => [
-                              ...prev,
-                              {
-                                child_name: '',
-                                phone: '',
-                                email: '',
-                                max_contact: '',
-                                age: '10',
-                                parent_name: '',
-                                remaining_lessons: '0',
-                              },
-                            ])
-                          }
-                          className="inline-flex min-h-[38px] cursor-pointer items-center gap-1.5 rounded-xl border border-[#E5E7EB] bg-[#F9FAFB] px-3.5 text-xs font-medium text-[#111827] hover:bg-[#F3F4F6]"
-                        >
-                          <Plus className="h-3.5 w-3.5 text-[#C86D2D]" strokeWidth={2} />
-                          Добавить строку
-                        </button>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setMoyKlassRows((prev) => [...prev, createEmptyMoyKlassRow()])
+                            }
+                            className="inline-flex min-h-[38px] cursor-pointer items-center gap-1.5 rounded-xl border border-[#E5E7EB] bg-[#F9FAFB] px-3.5 text-xs font-medium text-[#111827] hover:bg-[#F3F4F6]"
+                          >
+                            <Plus className="h-3.5 w-3.5 text-[#C86D2D]" strokeWidth={2} />
+                            Добавить строку
+                          </button>
+                          {moyKlassRows.length > 1 && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setMoyKlassRows([createEmptyMoyKlassRow()]);
+                                setImportParseSummary(null);
+                                setCsvImportText('');
+                              }}
+                              className="inline-flex min-h-[38px] cursor-pointer items-center gap-1.5 rounded-xl border border-[#E5E7EB] bg-white px-3 text-xs font-medium text-[#6B7280] hover:bg-[#FEF2F2] hover:text-[#991B1B]"
+                            >
+                              Очистить таблицу
+                            </button>
+                          )}
+                        </div>
 
                         <button
                           type="submit"
-                          className="inline-flex min-h-[42px] cursor-pointer items-center gap-1.5 rounded-xl bg-[#C86D2D] px-4 text-xs font-semibold text-white shadow-sm hover:bg-[#B05B20]"
+                          disabled={importingMoyKlass}
+                          className="inline-flex min-h-[42px] cursor-pointer items-center gap-1.5 rounded-xl bg-[#C86D2D] px-4 text-xs font-semibold text-white shadow-sm hover:bg-[#B05B20] disabled:cursor-not-allowed disabled:opacity-60"
                         >
                           <FileSpreadsheet className="h-4 w-4" strokeWidth={1.75} />
-                          Импортировать таблицу в базу
+                          {importingMoyKlass
+                            ? 'Сохранение в базу...'
+                            : 'Импортировать таблицу в базу'}
                         </button>
                       </div>
+
+                      {/* Generated LK links after import */}
+                      {importedStudentLinks.length > 0 && (
+                        <div className="mt-4 rounded-xl border border-[#A7F3D0] bg-[#ECFDF5] p-3.5">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="text-xs font-semibold text-[#065F46]">
+                              Сгенерированы личные кабинеты ({importedStudentLinks.length}) — можно
+                              отправлять ссылки родителям:
+                            </div>
+                            <div className="flex items-center gap-2">
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  const allText = importedStudentLinks
+                                    .map(
+                                      (item) =>
+                                        `${item.child_name}${item.parent_name ? ` (${item.parent_name})` : ''}: ${window.location.origin}/lk/${item.access_token}`
+                                    )
+                                    .join('\n');
+                                  try {
+                                    await navigator.clipboard.writeText(allText);
+                                    setCopiedImportToken('ALL');
+                                    setTimeout(() => setCopiedImportToken(null), 2500);
+                                  } catch {
+                                    // ignore clipboard error
+                                  }
+                                }}
+                                className="inline-flex min-h-[32px] cursor-pointer items-center gap-1 rounded-lg bg-[#065F46] px-2.5 text-[11px] font-semibold text-white hover:bg-[#047857]"
+                              >
+                                <Copy className="h-3 w-3" strokeWidth={1.75} />
+                                {copiedImportToken === 'ALL' ? 'Скопировано!' : 'Скопировать все'}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setImportedStudentLinks([])}
+                                className="cursor-pointer text-[11px] font-medium text-[#065F46]/70 hover:text-[#065F46]"
+                              >
+                                Скрыть
+                              </button>
+                            </div>
+                          </div>
+                          {importedStudentLinks.length > 5 && (
+                            <div className="relative mt-2.5">
+                              <Search
+                                className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-[#065F46]/60"
+                                strokeWidth={1.75}
+                              />
+                              <input
+                                type="text"
+                                value={importedLinksSearch}
+                                onChange={(e) => setImportedLinksSearch(e.target.value)}
+                                placeholder="Найти ссылку по фамилии/имени ученика, родителю или телефону..."
+                                className="min-h-[36px] w-full rounded-lg border border-[#A7F3D0] bg-white pr-8 pl-8 text-xs text-[#111827] focus:border-[#065F46] focus:outline-none"
+                              />
+                              {importedLinksSearch && (
+                                <button
+                                  type="button"
+                                  onClick={() => setImportedLinksSearch('')}
+                                  aria-label="Очистить поиск ссылок"
+                                  className="absolute top-1/2 right-1.5 inline-flex h-6 w-6 -translate-y-1/2 cursor-pointer items-center justify-center rounded text-[#6B7280] hover:bg-[#ECFDF5]"
+                                >
+                                  <X className="h-3.5 w-3.5" strokeWidth={1.75} />
+                                </button>
+                              )}
+                            </div>
+                          )}
+                          <div className="mt-2.5 max-h-56 space-y-1.5 overflow-y-auto">
+                            {filteredImportedLinks.map((item, i) => {
+                              const link = `${window.location.origin}/lk/${item.access_token}`;
+                              const isCopied = copiedImportToken === item.access_token;
+                              return (
+                                <div
+                                  key={`${item.family_id}-${i}`}
+                                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#A7F3D0]/70 bg-white px-3 py-2 text-xs"
+                                >
+                                  <div className="min-w-0 flex-1">
+                                    <div className="font-semibold text-[#111827]">
+                                      {item.child_name}
+                                      {item.parent_name ? ` · ${item.parent_name}` : ''}
+                                      {item.phone ? ` · ${item.phone}` : ''}
+                                    </div>
+                                    <div className="truncate font-mono text-[11px] text-[#6B7280]">
+                                      {link}
+                                    </div>
+                                  </div>
+                                  <button
+                                    type="button"
+                                    onClick={async () => {
+                                      try {
+                                        await navigator.clipboard.writeText(link);
+                                        setCopiedImportToken(item.access_token);
+                                        setTimeout(() => setCopiedImportToken(null), 2000);
+                                      } catch {
+                                        // ignore clipboard error
+                                      }
+                                    }}
+                                    className="inline-flex min-h-[32px] shrink-0 cursor-pointer items-center gap-1 rounded-lg border border-[#E5E7EB] bg-[#F9FAFB] px-2.5 text-[11px] font-semibold text-[#111827] hover:bg-[#F3F4F6]"
+                                  >
+                                    <Copy className="h-3 w-3 text-[#C86D2D]" strokeWidth={1.75} />
+                                    {isCopied ? 'Скопировано!' : 'Скопировать ссылку'}
+                                  </button>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      )}
                     </form>
                   </div>
 
@@ -3959,7 +4874,8 @@ export const MasterPanelPage: React.FC<MasterPanelPageProps> = ({ onNavigate }) 
                             onClick={() => {
                               setCardChildId(ch.id);
                               setCardChildName(ch.name);
-                              setCardChildAge(ch.age);
+                              setCardChildAge(ch.age != null ? String(ch.age) : '');
+                              setCardChildBirthDate(ch.birth_date ?? '');
                             }}
                             className={`cursor-pointer rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors ${
                               cardChildId === ch.id
@@ -3977,15 +4893,19 @@ export const MasterPanelPage: React.FC<MasterPanelPageProps> = ({ onNavigate }) 
                   {/* Student Details Summary Pills */}
                   <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
                     <div className="rounded-xl border border-[#E5E7EB] bg-[#F9FAFB] p-3">
-                      <div className="text-[11px] text-[#6B7280]">Возраст</div>
+                      <div className="text-[11px] text-[#6B7280]">Возраст / ДР</div>
                       <div className="mt-0.5 font-display text-sm font-bold text-[#111827]">
-                        {pluralizeYears(cardChildAge)}
+                        {cardChildAge
+                          ? pluralizeYears(Number(cardChildAge))
+                          : cardChildBirthDate
+                            ? formatBirthDateRu(cardChildBirthDate)
+                            : 'Не указан'}
                       </div>
                     </div>
                     <div className="rounded-xl border border-[#E5E7EB] bg-[#F9FAFB] p-3">
-                      <div className="text-[11px] text-[#6B7280]">Мессенджер MAX</div>
+                      <div className="text-[11px] text-[#6B7280]">ВКонтакте / MAX</div>
                       <div className="mt-0.5 truncate font-display text-sm font-bold text-[#111827]">
-                        {cardMax || 'Не указан'}
+                        {cardVk || cardMax || 'Не указан'}
                       </div>
                     </div>
                     <div className="rounded-xl border border-[#E5E7EB] bg-[#F9FAFB] p-3">
@@ -4023,22 +4943,63 @@ export const MasterPanelPage: React.FC<MasterPanelPageProps> = ({ onNavigate }) 
                         />
                       </div>
 
+                      <div className="grid grid-cols-2 gap-2">
+                        <div>
+                          <label
+                            htmlFor="card-child-birth"
+                            className="block text-xs font-medium text-[#374151]"
+                          >
+                            Дата рождения
+                          </label>
+                          <input
+                            id="card-child-birth"
+                            type="date"
+                            value={cardChildBirthDate}
+                            onChange={(e) => {
+                              const nextDate = e.target.value;
+                              setCardChildBirthDate(nextDate);
+                              const calcAge = computeAgeFromBirthDate(nextDate);
+                              if (calcAge !== null) {
+                                setCardChildAge(String(calcAge));
+                              }
+                            }}
+                            className="mt-1 min-h-[42px] w-full rounded-xl border border-[#E5E7EB] bg-[#F9FAFB] px-2.5 text-sm text-[#111827] tabular-nums focus:border-[#C86D2D] focus:bg-white focus:outline-none"
+                          />
+                        </div>
+                        <div>
+                          <label
+                            htmlFor="card-child-age"
+                            className="block text-xs font-medium text-[#374151]"
+                          >
+                            Возраст (лет)
+                          </label>
+                          <input
+                            id="card-child-age"
+                            type="number"
+                            min={3}
+                            max={99}
+                            value={cardChildAge}
+                            onChange={(e) => setCardChildAge(e.target.value)}
+                            placeholder="Не указан"
+                            className="mt-1 min-h-[42px] w-full rounded-xl border border-[#E5E7EB] bg-[#F9FAFB] px-3 text-sm text-[#111827] tabular-nums focus:border-[#C86D2D] focus:bg-white focus:outline-none"
+                          />
+                        </div>
+                      </div>
+
                       <div>
                         <label
-                          htmlFor="card-child-age"
+                          htmlFor="card-parent-name"
                           className="block text-xs font-medium text-[#374151]"
                         >
-                          Возраст (лет)
+                          ФИО родителя / контактного лица
                         </label>
                         <input
-                          id="card-child-age"
-                          type="number"
-                          min={3}
-                          max={99}
-                          required
-                          value={cardChildAge}
-                          onChange={(e) => setCardChildAge(Number(e.target.value))}
-                          className="mt-1 min-h-[42px] w-full rounded-xl border border-[#E5E7EB] bg-[#F9FAFB] px-3 text-sm text-[#111827] tabular-nums focus:border-[#C86D2D] focus:bg-white focus:outline-none"
+                          id="card-parent-name"
+                          type="text"
+                          value={cardParentName}
+                          onChange={(e) => setCardParentName(e.target.value)}
+                          placeholder="Не указано"
+                          className="mt-1 min-h-[42px] w-full rounded-xl border border-[#E5E7EB] bg-[#F9FAFB] px-3 text-sm text-[#111827] focus:border-[#C86D2D] focus:bg-white focus:outline-none"
                         />
                       </div>
 
@@ -4052,7 +5013,6 @@ export const MasterPanelPage: React.FC<MasterPanelPageProps> = ({ onNavigate }) 
                         <input
                           id="card-parent-phone"
                           type="tel"
-                          required
                           value={cardPhone}
                           onChange={(e) => setCardPhone(e.target.value)}
                           placeholder="+7 (922) 000-00-00"
@@ -4062,17 +5022,17 @@ export const MasterPanelPage: React.FC<MasterPanelPageProps> = ({ onNavigate }) 
 
                       <div>
                         <label
-                          htmlFor="card-parent-email"
+                          htmlFor="card-parent-vk"
                           className="block text-xs font-medium text-[#374151]"
                         >
-                          Почта (Email)
+                          ВКонтакте (ссылка или ID)
                         </label>
                         <input
-                          id="card-parent-email"
-                          type="email"
-                          value={cardEmail}
-                          onChange={(e) => setCardEmail(e.target.value)}
-                          placeholder="student@example.ru"
+                          id="card-parent-vk"
+                          type="text"
+                          value={cardVk}
+                          onChange={(e) => setCardVk(e.target.value)}
+                          placeholder="vk.com/id123456"
                           className="mt-1 min-h-[42px] w-full rounded-xl border border-[#E5E7EB] bg-[#F9FAFB] px-3 text-sm text-[#111827] focus:border-[#C86D2D] focus:bg-white focus:outline-none"
                         />
                       </div>
@@ -4094,20 +5054,19 @@ export const MasterPanelPage: React.FC<MasterPanelPageProps> = ({ onNavigate }) 
                         />
                       </div>
 
-                      <div>
+                      <div className="sm:col-span-2">
                         <label
-                          htmlFor="card-parent-name"
+                          htmlFor="card-parent-email"
                           className="block text-xs font-medium text-[#374151]"
                         >
-                          Контактное лицо / родитель
+                          Почта (Email)
                         </label>
                         <input
-                          id="card-parent-name"
-                          type="text"
-                          required
-                          value={cardParentName}
-                          onChange={(e) => setCardParentName(e.target.value)}
-                          placeholder="ФИО"
+                          id="card-parent-email"
+                          type="email"
+                          value={cardEmail}
+                          onChange={(e) => setCardEmail(e.target.value)}
+                          placeholder="student@example.ru"
                           className="mt-1 min-h-[42px] w-full rounded-xl border border-[#E5E7EB] bg-[#F9FAFB] px-3 text-sm text-[#111827] focus:border-[#C86D2D] focus:bg-white focus:outline-none"
                         />
                       </div>
@@ -4135,6 +5094,181 @@ export const MasterPanelPage: React.FC<MasterPanelPageProps> = ({ onNavigate }) 
             </div>
           );
         })()}
+
+      {/* Модальное окно редактирования / создания занятия прямо поверх текущего места просмотра (без скролла вверх) */}
+      {lessonModalOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-3 sm:p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label={editingLessonId !== null ? 'Редактировать занятие' : 'Добавить занятие'}
+          onClick={(e) => {
+            if (e.target === e.currentTarget) {
+              resetLessonForm();
+              setLessonModalOpen(false);
+            }
+          }}
+        >
+          <div className="flex max-h-[92vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-[#E5E7EB] bg-white shadow-xl">
+            <div className="flex items-center justify-between gap-3 border-b border-[#E5E7EB] bg-[#F9FAFB] px-5 py-3.5">
+              <h3 className="font-display text-base font-bold text-[#111827]">
+                {editingLessonId !== null
+                  ? 'Редактировать занятие / группу'
+                  : 'Добавить занятие в расписание'}
+              </h3>
+              <button
+                type="button"
+                onClick={() => {
+                  resetLessonForm();
+                  setLessonModalOpen(false);
+                }}
+                aria-label="Закрыть окно редактирования"
+                className="inline-flex min-h-[38px] min-w-[38px] cursor-pointer items-center justify-center rounded-xl border border-[#E5E7EB] bg-white text-[#6B7280] hover:bg-[#F3F4F6] hover:text-[#111827]"
+              >
+                <X className="h-4 w-4" strokeWidth={1.75} />
+              </button>
+            </div>
+
+            <form onSubmit={handleSaveLesson} className="flex-1 overflow-y-auto p-5">
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
+                <div className="sm:col-span-2 lg:col-span-2">
+                  <label className="block text-xs font-medium text-[#6B7280]">
+                    Название занятия
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={lessonTitle}
+                    onChange={(e) => setLessonTitle(e.target.value)}
+                    placeholder={
+                      lessonType === 'masterclass'
+                        ? 'Например: Полка из массива или скворечник'
+                        : lessonType === 'individual'
+                          ? 'Индивидуальное занятие'
+                          : lessonType === 'birthday'
+                            ? 'День рождения в мастерской'
+                            : 'Групповое занятие'
+                    }
+                    className="mt-1 min-h-[44px] w-full rounded-xl border border-[#E5E7EB] bg-[#F9FAFB] px-3 text-sm focus:border-[#C86D2D] focus:bg-white focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-[#6B7280]">Формат</label>
+                  <select
+                    value={lessonType}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      const nextType: LessonType =
+                        val === 'masterclass' || val === 'individual' || val === 'birthday'
+                          ? val
+                          : 'group';
+                      setLessonType(nextType);
+                      if (nextType === 'individual') {
+                        setLessonCapacity(1);
+                      } else if (editingLessonId === null) {
+                        if (nextType === 'birthday') setLessonCapacity(8);
+                        else if (nextType === 'masterclass') setLessonCapacity(6);
+                        else {
+                          setLessonCapacity(defaultGroupCapacity);
+                          if (!lessonTitle.trim()) setLessonTitle('Групповое занятие');
+                        }
+                      }
+                    }}
+                    className="mt-1 min-h-[44px] w-full rounded-xl border border-[#E5E7EB] bg-[#F9FAFB] px-3 text-sm focus:border-[#C86D2D] focus:bg-white focus:outline-none"
+                  >
+                    <option value="group">Группа</option>
+                    <option value="masterclass">Мастер-класс</option>
+                    <option value="individual">Индивидуальное</option>
+                    <option value="birthday">День рождения</option>
+                  </select>
+                </div>
+                <div className="sm:col-span-2 lg:col-span-3">
+                  <MonthDateTimePicker
+                    mode="datetime"
+                    value={lessonStart}
+                    onChange={setLessonStart}
+                    lessonCountByDate={lessonCountByDate}
+                    label="Дата и время начала"
+                    compact
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-[#6B7280]">
+                    Вместимость (мест)
+                  </label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={100}
+                    disabled={lessonType === 'individual'}
+                    value={lessonType === 'individual' ? 1 : lessonCapacity}
+                    onChange={(e) => setLessonCapacity(Number(e.target.value))}
+                    className="mt-1 min-h-[44px] w-full rounded-xl border border-[#E5E7EB] bg-[#F9FAFB] px-3 text-sm tabular-nums focus:border-[#C86D2D] focus:bg-white focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-[#6B7280]">
+                    Длительность (минут)
+                  </label>
+                  <input
+                    type="number"
+                    min={15}
+                    max={240}
+                    value={lessonDuration}
+                    onChange={(e) => setLessonDuration(Number(e.target.value))}
+                    className="mt-1 min-h-[44px] w-full rounded-xl border border-[#E5E7EB] bg-[#F9FAFB] px-3 text-sm tabular-nums focus:border-[#C86D2D] focus:bg-white focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-[#6B7280]">
+                    Разовая цена (₽)
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    step={50}
+                    value={lessonPrice}
+                    onChange={(e) => setLessonPrice(Number(e.target.value))}
+                    className="mt-1 min-h-[44px] w-full rounded-xl border border-[#E5E7EB] bg-[#F9FAFB] px-3 text-sm tabular-nums focus:border-[#C86D2D] focus:bg-white focus:outline-none"
+                  />
+                </div>
+              </div>
+
+              <div className="mt-4">
+                <label className="block text-xs font-medium text-[#6B7280]">
+                  Описание (материалы, возраст)
+                </label>
+                <input
+                  type="text"
+                  value={lessonDesc}
+                  onChange={(e) => setLessonDesc(e.target.value)}
+                  placeholder="Краткое описание для родителей"
+                  className="mt-1 min-h-[44px] w-full rounded-xl border border-[#E5E7EB] bg-[#F9FAFB] px-3 text-sm focus:border-[#C86D2D] focus:bg-white focus:outline-none"
+                />
+              </div>
+
+              <div className="mt-5 flex flex-wrap justify-end gap-2 border-t border-[#F3F4F6] pt-4">
+                <button
+                  type="button"
+                  onClick={() => {
+                    resetLessonForm();
+                    setLessonModalOpen(false);
+                  }}
+                  className="min-h-[42px] cursor-pointer rounded-xl border border-[#E5E7EB] bg-white px-4 text-sm font-medium text-[#6B7280] hover:bg-[#F9FAFB]"
+                >
+                  Отмена
+                </button>
+                <button
+                  type="submit"
+                  className="min-h-[42px] cursor-pointer rounded-xl bg-[#C86D2D] px-5 text-sm font-semibold text-white shadow-sm hover:bg-[#B05B20]"
+                >
+                  {editingLessonId !== null ? 'Сохранить изменения' : 'Создать занятие'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

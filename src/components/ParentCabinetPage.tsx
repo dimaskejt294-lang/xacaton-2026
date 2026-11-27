@@ -29,12 +29,14 @@ import {
 import { AnimatePresence, motion } from 'motion/react';
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import type { LegalDocKey, LegalDocumentItem, ParentDashboardData } from '../types.ts';
+import { isPlaceholderPhoneDigits } from '../utils/moyklassParser.ts';
 import {
   bookingStatusClasses,
   bookingStatusLabel,
   formatDateRu,
   formatDateTimeRu,
   formatMoney,
+  formatSurgutTime,
   lessonTypeLabel,
   paymentMethodLabel,
   paymentStatusClasses,
@@ -42,6 +44,7 @@ import {
   pluralizeLessons,
   pluralizeYears,
 } from '../utils/format.ts';
+import { computeAgeFromBirthDate } from '../utils/moyklassParser.ts';
 import {
   getDevicePushStatus,
   subscribeFamilyPush,
@@ -49,6 +52,7 @@ import {
 import {
   formatLongDateRu,
   formatShortDateRu,
+  formatWeekdayDateRu,
   groupWeekendSlots,
 } from '../utils/scheduleGroups.ts';
 import { LegalDocumentModal } from './LegalDocumentModal.tsx';
@@ -116,14 +120,17 @@ export const ParentCabinetPage: React.FC<ParentCabinetPageProps> = ({
   // Student profile editor state
   const [showProfileEditor, setShowProfileEditor] = useState(false);
   const [profileChildren, setProfileChildren] = useState<
-    Array<{ id?: number; name: string; age: number }>
+    Array<{ id?: number; name: string; age: string; birth_date: string }>
   >([]);
   const [profileParentName, setProfileParentName] = useState('');
   const [profilePhone, setProfilePhone] = useState('');
   const [profileEmail, setProfileEmail] = useState('');
   const [profileMax, setProfileMax] = useState('');
+  const [profileVk, setProfileVk] = useState('');
   const [profilePersonalDataConsent, setProfilePersonalDataConsent] = useState(true);
   const [savingProfile, setSavingProfile] = useState(false);
+  const [dismissedProfileBanner, setDismissedProfileBanner] = useState(false);
+  const [quickProfileExpanded, setQuickProfileExpanded] = useState(false);
   const [copiedMyLink, setCopiedMyLink] = useState(false);
   const [expandedGroupKey, setExpandedGroupKey] = useState<string | null>(null);
   const [mobileGroupDay, setMobileGroupDay] = useState<'all' | 'sat' | 'sun'>('all');
@@ -165,8 +172,13 @@ export const ParentCabinetPage: React.FC<ParentCabinetPageProps> = ({
       onTokenValid(token);
       setProfileChildren(
         json.children.length > 0
-          ? json.children.map((c) => ({ id: c.id, name: c.name, age: c.age }))
-          : [{ name: json.family.parent_name || '', age: 10 }]
+          ? json.children.map((c) => ({
+              id: c.id,
+              name: c.name,
+              age: c.age != null ? String(c.age) : '',
+              birth_date: c.birth_date || '',
+            }))
+          : [{ name: json.family.parent_name || '', age: '', birth_date: '' }]
       );
       setProfileParentName(
         json.family.parent_name === 'Новый ученик' ? '' : json.family.parent_name || ''
@@ -174,15 +186,17 @@ export const ParentCabinetPage: React.FC<ParentCabinetPageProps> = ({
       setProfilePhone(json.family.phone === 'Не указан' ? '' : json.family.phone || '');
       setProfileEmail(json.family.email || '');
       setProfileMax(json.family.max_contact || '');
-      if (
+      setProfileVk(json.family.vk_contact || '');
+      const missingCore =
+        !json.family.parent_name?.trim() ||
         json.family.parent_name === 'Новый ученик' ||
-        json.family.phone === 'Не указан'
-      ) {
-        setShowProfileEditor(true);
-        setProfilePersonalDataConsent(false);
-      } else {
-        setProfilePersonalDataConsent(true);
+        !json.family.phone?.trim() ||
+        json.family.phone === 'Не указан' ||
+        json.children.some((c) => c.age === null && !c.birth_date?.trim());
+      if (missingCore) {
+        setQuickProfileExpanded(true);
       }
+      setProfilePersonalDataConsent(true);
       setSelectedChildId((prev) => {
         if (prev !== 'all' && json.children.some((c) => c.id === prev)) {
           return prev;
@@ -272,6 +286,34 @@ export const ParentCabinetPage: React.FC<ParentCabinetPageProps> = ({
       return childMatch && b.status !== 'booked';
     });
   }, [data, selectedChildId]);
+
+  const missingProfileFields = useMemo(() => {
+    if (!data) return [] as string[];
+    const missing: string[] = [];
+    if (!data.family.parent_name?.trim() || data.family.parent_name === 'Новый ученик') {
+      missing.push('ФИО родителя');
+    }
+    const rawPhone = data.family.phone?.trim() ?? '';
+    if (!rawPhone || rawPhone === 'Не указан' || isPlaceholderPhoneDigits(rawPhone)) {
+      missing.push('Телефон');
+    }
+    const anyMissingAgeAndBirth = data.children.some(
+      (c) => c.age === null && !c.birth_date?.trim()
+    );
+    const anyMissingBirthDate = data.children.some((c) => !c.birth_date?.trim());
+    if (anyMissingAgeAndBirth) {
+      missing.push('Дата рождения / возраст ребёнка');
+    } else if (anyMissingBirthDate) {
+      missing.push('Дата рождения ребёнка');
+    }
+    if (!data.family.vk_contact?.trim() && !data.family.max_contact?.trim()) {
+      missing.push('VK или мессенджер MAX');
+    }
+    if (!data.family.email?.trim()) {
+      missing.push('Email');
+    }
+    return missing;
+  }, [data]);
 
   const handleBookLesson = async (lessonId: number, goToPaymentAfter = false) => {
     if (!activeChildIdForAction) return;
@@ -634,12 +676,12 @@ export const ParentCabinetPage: React.FC<ParentCabinetPageProps> = ({
 
   const handleAddProfileChild = () => {
     if (profileChildren.length >= 10) return;
-    setProfileChildren((prev) => [...prev, { name: '', age: 10 }]);
+    setProfileChildren((prev) => [...prev, { name: '', age: '', birth_date: '' }]);
   };
 
   const handleUpdateProfileChild = (
     idx: number,
-    patch: Partial<{ name: string; age: number }>
+    patch: Partial<{ name: string; age: string; birth_date: string }>
   ) => {
     setProfileChildren((prev) =>
       prev.map((item, i) => (i === idx ? { ...item, ...patch } : item))
@@ -670,7 +712,12 @@ export const ParentCabinetPage: React.FC<ParentCabinetPageProps> = ({
       return;
     }
     const cleanChildren = profileChildren
-      .map((c) => ({ id: c.id, name: c.name.trim(), age: Number(c.age) || 10 }))
+      .map((c) => ({
+        id: c.id,
+        name: c.name.trim(),
+        age: c.age.trim() ? Number(c.age) : null,
+        birth_date: c.birth_date.trim(),
+      }))
       .filter((c) => c.name.length > 0);
     if (cleanChildren.length === 0) {
       setBanner({
@@ -685,11 +732,12 @@ export const ParentCabinetPage: React.FC<ParentCabinetPageProps> = ({
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          parent_name: profileParentName.trim() || cleanChildren[0].name,
+          parent_name: profileParentName.trim(),
           children: cleanChildren,
           phone: profilePhone.trim(),
           email: profileEmail.trim(),
           max_contact: profileMax.trim(),
+          vk_contact: profileVk.trim(),
         }),
       });
       const body = (await res.json()) as { error?: string };
@@ -699,9 +747,10 @@ export const ParentCabinetPage: React.FC<ParentCabinetPageProps> = ({
       }
       setBanner({
         type: 'success',
-        text: 'Анкета семьи и учеников успешно сохранена!',
+        text: 'Данные профиля успешно сохранены!',
       });
       setShowProfileEditor(false);
+      setQuickProfileExpanded(false);
       await loadCabinet();
     } catch (err) {
       console.warn('[ParentCabinetPage] Ошибка сохранения профиля:', err);
@@ -768,12 +817,22 @@ export const ParentCabinetPage: React.FC<ParentCabinetPageProps> = ({
         <div>
           <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs font-medium text-[#6B7280]">
             <span>Личный кабинет ученика</span>
-            <span aria-hidden="true">·</span>
-            <span>{data.family.phone}</span>
+            {data.family.phone && data.family.phone !== 'Не указан' && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span>{data.family.phone}</span>
+              </>
+            )}
             {data.family.email && (
               <>
                 <span aria-hidden="true">·</span>
                 <span>{data.family.email}</span>
+              </>
+            )}
+            {data.family.vk_contact && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span className="font-medium text-[#374151]">ВК: {data.family.vk_contact}</span>
               </>
             )}
             {data.family.max_contact && (
@@ -784,7 +843,9 @@ export const ParentCabinetPage: React.FC<ParentCabinetPageProps> = ({
             )}
           </div>
           <h1 className="mt-0.5 font-display text-xl font-bold tracking-tight text-[#111827] sm:text-2xl">
-            {data.family.parent_name}
+            {data.family.parent_name && data.family.parent_name !== 'Новый ученик'
+              ? data.family.parent_name
+              : data.children[0]?.name || 'Личный кабинет'}
           </h1>
         </div>
 
@@ -836,6 +897,192 @@ export const ParentCabinetPage: React.FC<ParentCabinetPageProps> = ({
         </div>
       </div>
 
+      {/* Non-blocking Profile Completeness Banner (shown at top when fields are missing) */}
+      {missingProfileFields.length > 0 && !dismissedProfileBanner && !showProfileEditor && (
+        <div className="mt-4 rounded-2xl border border-[#F3D2B3] bg-[#FDF4ED] p-4 shadow-[0_1px_3px_rgba(0,0,0,0.04)] sm:p-5">
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+            <div className="flex items-start gap-3">
+              <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-[#C86D2D]/15 text-[#C86D2D]">
+                <User className="h-4 w-4" strokeWidth={1.75} />
+              </div>
+              <div>
+                <h2 className="font-display text-sm font-bold text-[#111827] sm:text-base">
+                  Дополните данные профиля
+                </h2>
+                <p className="mt-0.5 text-xs leading-relaxed text-[#4B5563]">
+                  Не заполнено:{' '}
+                  <span className="font-semibold text-[#9A4E1A]">
+                    {missingProfileFields.join(', ')}
+                  </span>
+                  . Вы можете дополнить данные сейчас или сделать это позже — доступ к расписанию и
+                  абонементам открыт сразу.
+                </p>
+              </div>
+            </div>
+
+            <div className="flex shrink-0 flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setQuickProfileExpanded((prev) => !prev)}
+                className="inline-flex min-h-[38px] cursor-pointer items-center gap-1.5 rounded-xl bg-[#C86D2D] px-3.5 text-xs font-semibold text-white shadow-sm hover:bg-[#B05B20]"
+              >
+                <span>{quickProfileExpanded ? 'Свернуть форму' : 'Дополнить данные'}</span>
+                <ChevronDown
+                  className={`h-3.5 w-3.5 transition-transform ${
+                    quickProfileExpanded ? 'rotate-180' : ''
+                  }`}
+                  strokeWidth={2}
+                />
+              </button>
+              <button
+                type="button"
+                onClick={() => setDismissedProfileBanner(true)}
+                className="min-h-[38px] cursor-pointer rounded-xl border border-[#E5E7EB] bg-white px-3 text-xs font-medium text-[#6B7280] hover:bg-[#F9FAFB] hover:text-[#111827]"
+              >
+                Позже
+              </button>
+            </div>
+          </div>
+
+          {quickProfileExpanded && (
+            <form
+              onSubmit={handleSaveProfile}
+              className="mt-4 space-y-3.5 border-t border-[#F3D2B3] pt-4"
+            >
+              {/* Children birth date / age rows */}
+              <div className="space-y-2">
+                {profileChildren.map((child, idx) => (
+                  <div
+                    key={child.id ?? `quick-${idx}`}
+                    className="grid grid-cols-1 gap-2.5 sm:grid-cols-12"
+                  >
+                    <div className="sm:col-span-5">
+                      <label className="block text-xs font-medium text-[#4B5563]">
+                        Имя и фамилия ребёнка
+                      </label>
+                      <input
+                        type="text"
+                        required
+                        value={child.name}
+                        onChange={(e) => handleUpdateProfileChild(idx, { name: e.target.value })}
+                        placeholder="Имя ребёнка"
+                        className="mt-1 min-h-[40px] w-full rounded-xl border border-[#E5E7EB] bg-white px-3 text-sm text-[#111827] focus:border-[#C86D2D] focus:outline-none"
+                      />
+                    </div>
+                    <div className="sm:col-span-4">
+                      <label className="block text-xs font-medium text-[#4B5563]">
+                        Дата рождения
+                      </label>
+                      <input
+                        type="date"
+                        value={child.birth_date}
+                        onChange={(e) => {
+                          const nextDate = e.target.value;
+                          const calcAge = computeAgeFromBirthDate(nextDate);
+                          handleUpdateProfileChild(idx, {
+                            birth_date: nextDate,
+                            ...(calcAge !== null ? { age: String(calcAge) } : {}),
+                          });
+                        }}
+                        className="mt-1 min-h-[40px] w-full rounded-xl border border-[#E5E7EB] bg-white px-3 text-sm text-[#111827] tabular-nums focus:border-[#C86D2D] focus:outline-none"
+                      />
+                    </div>
+                    <div className="sm:col-span-3">
+                      <label className="block text-xs font-medium text-[#4B5563]">
+                        Возраст (лет)
+                      </label>
+                      <input
+                        type="number"
+                        min={3}
+                        max={99}
+                        value={child.age}
+                        onChange={(e) => handleUpdateProfileChild(idx, { age: e.target.value })}
+                        placeholder="Например, 10"
+                        className="mt-1 min-h-[40px] w-full rounded-xl border border-[#E5E7EB] bg-white px-3 text-sm text-[#111827] tabular-nums focus:border-[#C86D2D] focus:outline-none"
+                      />
+                    </div>
+                  </div>
+                ))}
+              </div>
+
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-5">
+                <div>
+                  <label className="block text-xs font-medium text-[#4B5563]">ФИО родителя</label>
+                  <input
+                    type="text"
+                    value={profileParentName}
+                    onChange={(e) => setProfileParentName(e.target.value)}
+                    placeholder="Иванова Мария"
+                    className="mt-1 min-h-[40px] w-full rounded-xl border border-[#E5E7EB] bg-white px-3 text-sm text-[#111827] focus:border-[#C86D2D] focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-[#4B5563]">Телефон</label>
+                  <input
+                    type="tel"
+                    value={profilePhone}
+                    onChange={(e) => setProfilePhone(e.target.value)}
+                    placeholder="+7 (922) 000-00-00"
+                    className="mt-1 min-h-[40px] w-full rounded-xl border border-[#E5E7EB] bg-white px-3 text-sm text-[#111827] focus:border-[#C86D2D] focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-[#4B5563]">
+                    ВКонтакте (ссылка / ID)
+                  </label>
+                  <input
+                    type="text"
+                    value={profileVk}
+                    onChange={(e) => setProfileVk(e.target.value)}
+                    placeholder="vk.com/id..."
+                    className="mt-1 min-h-[40px] w-full rounded-xl border border-[#E5E7EB] bg-white px-3 text-sm text-[#111827] focus:border-[#C86D2D] focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-[#4B5563]">
+                    Мессенджер MAX
+                  </label>
+                  <input
+                    type="text"
+                    value={profileMax}
+                    onChange={(e) => setProfileMax(e.target.value)}
+                    placeholder="@ник или номер"
+                    className="mt-1 min-h-[40px] w-full rounded-xl border border-[#E5E7EB] bg-white px-3 text-sm text-[#111827] focus:border-[#C86D2D] focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-[#4B5563]">Почта (Email)</label>
+                  <input
+                    type="email"
+                    value={profileEmail}
+                    onChange={(e) => setProfileEmail(e.target.value)}
+                    placeholder="parent@mail.ru"
+                    className="mt-1 min-h-[40px] w-full rounded-xl border border-[#E5E7EB] bg-white px-3 text-sm text-[#111827] focus:border-[#C86D2D] focus:outline-none"
+                  />
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setQuickProfileExpanded(false)}
+                  className="min-h-[40px] cursor-pointer rounded-xl border border-[#E5E7EB] bg-white px-4 text-xs font-medium text-[#6B7280] hover:bg-[#F9FAFB]"
+                >
+                  Свернуть
+                </button>
+                <button
+                  type="submit"
+                  disabled={savingProfile}
+                  className="min-h-[40px] cursor-pointer rounded-xl bg-[#C86D2D] px-5 text-xs font-semibold text-white shadow-sm hover:bg-[#B05B20] disabled:opacity-60"
+                >
+                  {savingProfile ? 'Сохранение...' : 'Сохранить'}
+                </button>
+              </div>
+            </form>
+          )}
+        </div>
+      )}
+
       {/* Personal login link bar (overflow-safe on Android/iOS) */}
       <div className="mt-4 flex flex-col gap-2.5 overflow-hidden rounded-2xl border border-[#E5E7EB] bg-white px-4 py-3 text-xs shadow-2xs sm:flex-row sm:items-center sm:justify-between">
         <div className="min-w-0 flex-1 space-y-1 sm:flex sm:items-center sm:gap-2 sm:space-y-0">
@@ -866,8 +1113,8 @@ export const ParentCabinetPage: React.FC<ParentCabinetPageProps> = ({
               Анкета ученика и контакты родителя
             </h2>
             <p className="mt-0.5 text-xs text-[#6B7280]">
-              Сначала укажите имя, фамилию и возраст ребёнка (можно добавить нескольких детей), а
-              ниже — контакты родителя.
+              Укажите имя, фамилию и дату рождения (или возраст) ребёнка, а ниже — контакты родителя
+              (ВК, MAX, Email).
             </p>
           </div>
 
@@ -908,20 +1155,34 @@ export const ParentCabinetPage: React.FC<ParentCabinetPageProps> = ({
                   />
                 </div>
 
-                <div className="flex items-end gap-2">
-                  <div className="w-28">
+                <div className="flex flex-wrap items-end gap-2">
+                  <div className="w-40">
                     <label className="block text-xs font-medium text-[#6B7280]">
-                      Возраст *
+                      Дата рождения
                     </label>
                     <input
+                      type="date"
+                      value={child.birth_date}
+                      onChange={(e) => {
+                        const nextDate = e.target.value;
+                        const calcAge = computeAgeFromBirthDate(nextDate);
+                        handleUpdateProfileChild(idx, {
+                          birth_date: nextDate,
+                          ...(calcAge !== null ? { age: String(calcAge) } : {}),
+                        });
+                      }}
+                      className="mt-1 min-h-[42px] w-full rounded-xl border border-[#E5E7EB] bg-white px-2.5 text-sm text-[#111827] tabular-nums focus:border-[#C86D2D] focus:outline-none"
+                    />
+                  </div>
+                  <div className="w-24">
+                    <label className="block text-xs font-medium text-[#6B7280]">Возраст</label>
+                    <input
                       type="number"
-                      required
                       min={3}
                       max={99}
                       value={child.age}
-                      onChange={(e) =>
-                        handleUpdateProfileChild(idx, { age: Number(e.target.value) })
-                      }
+                      onChange={(e) => handleUpdateProfileChild(idx, { age: e.target.value })}
+                      placeholder="лет"
                       className="mt-1 min-h-[42px] w-full rounded-xl border border-[#E5E7EB] bg-white px-3 text-sm text-[#111827] tabular-nums focus:border-[#C86D2D] focus:outline-none"
                     />
                   </div>
@@ -941,14 +1202,13 @@ export const ParentCabinetPage: React.FC<ParentCabinetPageProps> = ({
           </div>
 
           {/* Parent details BELOW */}
-          <div className="mt-3.5 grid grid-cols-1 gap-3.5 sm:grid-cols-2 lg:grid-cols-4">
+          <div className="mt-3.5 grid grid-cols-1 gap-3.5 sm:grid-cols-2 lg:grid-cols-5">
             <div>
               <label className="block text-xs font-medium text-[#6B7280]">
-                Имя и фамилия родителя *
+                Имя и фамилия родителя
               </label>
               <input
                 type="text"
-                required
                 value={profileParentName}
                 onChange={(e) => setProfileParentName(e.target.value)}
                 placeholder="Потапова Мария"
@@ -957,12 +1217,9 @@ export const ParentCabinetPage: React.FC<ParentCabinetPageProps> = ({
             </div>
 
             <div>
-              <label className="block text-xs font-medium text-[#6B7280]">
-                Номер телефона *
-              </label>
+              <label className="block text-xs font-medium text-[#6B7280]">Номер телефона</label>
               <input
                 type="tel"
-                required
                 value={profilePhone}
                 onChange={(e) => setProfilePhone(e.target.value)}
                 placeholder="+7 (922) 000-00-00"
@@ -972,26 +1229,35 @@ export const ParentCabinetPage: React.FC<ParentCabinetPageProps> = ({
 
             <div>
               <label className="block text-xs font-medium text-[#6B7280]">
-                Почта (Email)
+                ВКонтакте (ссылка или ID)
               </label>
               <input
-                type="email"
-                value={profileEmail}
-                onChange={(e) => setProfileEmail(e.target.value)}
-                placeholder="parent@mail.ru"
+                type="text"
+                value={profileVk}
+                onChange={(e) => setProfileVk(e.target.value)}
+                placeholder="vk.com/id123456"
                 className="mt-1 min-h-[42px] w-full rounded-xl border border-[#E5E7EB] bg-[#F9FAFB] px-3 text-sm text-[#111827] focus:border-[#C86D2D] focus:bg-white focus:outline-none"
               />
             </div>
 
             <div>
-              <label className="block text-xs font-medium text-[#6B7280]">
-                Мессенджер MAX
-              </label>
+              <label className="block text-xs font-medium text-[#6B7280]">Мессенджер MAX</label>
               <input
                 type="text"
                 value={profileMax}
                 onChange={(e) => setProfileMax(e.target.value)}
                 placeholder="@ник или номер в MAX"
+                className="mt-1 min-h-[42px] w-full rounded-xl border border-[#E5E7EB] bg-[#F9FAFB] px-3 text-sm text-[#111827] focus:border-[#C86D2D] focus:bg-white focus:outline-none"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-[#6B7280]">Почта (Email)</label>
+              <input
+                type="email"
+                value={profileEmail}
+                onChange={(e) => setProfileEmail(e.target.value)}
+                placeholder="parent@mail.ru"
                 className="mt-1 min-h-[42px] w-full rounded-xl border border-[#E5E7EB] bg-[#F9FAFB] px-3 text-sm text-[#111827] focus:border-[#C86D2D] focus:bg-white focus:outline-none"
               />
             </div>
@@ -1045,7 +1311,7 @@ export const ParentCabinetPage: React.FC<ParentCabinetPageProps> = ({
                 disabled={savingProfile || !profilePersonalDataConsent}
                 className="min-h-[42px] cursor-pointer rounded-xl bg-[#C86D2D] px-5 text-sm font-medium text-white shadow-sm hover:bg-[#B05B20] disabled:cursor-not-allowed disabled:opacity-60"
               >
-                {savingProfile ? 'Сохранение...' : 'Сохранить анкету'}
+                {savingProfile ? 'Сохранение...' : 'Сохранить'}
               </button>
             </div>
           </div>
@@ -1084,6 +1350,80 @@ export const ParentCabinetPage: React.FC<ParentCabinetPageProps> = ({
         )}
       </AnimatePresence>
 
+      {/* Prominent Upcoming Bookings Banner ("Когда вы записаны") */}
+      {(() => {
+        const allUpcoming = data.bookings
+          .filter(
+            (b) =>
+              b.status === 'booked' &&
+              new Date(b.start_time).getTime() >= Date.now() - 2 * 3600 * 1000
+          )
+          .slice()
+          .sort((a, b) => new Date(a.start_time).getTime() - new Date(b.start_time).getTime());
+
+        if (allUpcoming.length === 0) return null;
+        const nearest = allUpcoming[0];
+
+        return (
+          <motion.div
+            initial={{ opacity: 0, y: 8 }}
+            animate={{ opacity: 1, y: 0 }}
+            transition={{ duration: 0.2 }}
+            className="mt-4 rounded-2xl border border-[#C86D2D]/35 bg-[#FDF4ED] p-4 shadow-[0_1px_3px_rgba(0,0,0,0.04)] sm:p-5"
+          >
+            <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-center">
+              <div className="min-w-0">
+                <div className="inline-flex items-center gap-1.5 text-xs font-bold uppercase tracking-wider text-[#C86D2D]">
+                  <CheckCircle2 className="h-4 w-4 shrink-0" strokeWidth={2} />
+                  <span>Вы записаны на занятие</span>
+                </div>
+                <div className="mt-1 font-display text-base font-bold text-[#111827] sm:text-lg">
+                  {formatWeekdayDateRu(nearest.start_time)} · {formatSurgutTime(nearest.start_time)}
+                </div>
+                <div className="mt-0.5 text-xs font-medium text-[#374151] sm:text-sm">
+                  {nearest.lesson_title} · Ученик: <strong>{nearest.child_name}</strong>
+                </div>
+                {allUpcoming.length > 1 && (
+                  <div className="mt-1.5 flex flex-wrap gap-1.5">
+                    {allUpcoming.slice(1, 3).map((extra) => (
+                      <span
+                        key={extra.id}
+                        className="rounded-lg border border-[#F3E2D3] bg-white px-2.5 py-0.5 text-[11px] font-medium text-[#374151] tabular-nums"
+                      >
+                        Также: {formatWeekdayDateRu(extra.start_time)},{' '}
+                        {formatSurgutTime(extra.start_time)} ({extra.child_name})
+                      </span>
+                    ))}
+                    {allUpcoming.length > 3 && (
+                      <span className="text-[11px] font-semibold text-[#C86D2D]">
+                        +{allUpcoming.length - 3} ещё
+                      </span>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              <div className="flex shrink-0 flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('upcoming')}
+                  className="min-h-[38px] cursor-pointer rounded-xl bg-[#C86D2D] px-3.5 text-xs font-semibold text-white shadow-xs hover:bg-[#B05B20]"
+                >
+                  Мои записи ({allUpcoming.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('payments')}
+                  className="min-h-[38px] cursor-pointer rounded-xl border border-[#C86D2D]/40 bg-white px-3.5 text-xs font-semibold text-[#C86D2D] hover:bg-[#FFF9F4]"
+                >
+                  Докупить абонемент
+                </button>
+              </div>
+            </div>
+          </motion.div>
+        );
+      })()}
+
       {/* Two Distinct Summary Cards: Remaining Lessons vs Money Balance */}
       <div className="mt-4 grid grid-cols-1 gap-3 sm:mt-6 sm:grid-cols-2 sm:gap-4">
         <motion.div
@@ -1120,15 +1460,17 @@ export const ParentCabinetPage: React.FC<ParentCabinetPageProps> = ({
               <span className="text-[#6B7280]">Активных абонементов нет</span>
             )}
 
-            {data.total_remaining_lessons <= 1 && (
-              <button
-                type="button"
-                onClick={() => setActiveTab('payments')}
-                className="cursor-pointer rounded-lg bg-[#FFFBEB] px-2.5 py-1 font-semibold text-[#92400E] hover:bg-[#FEF3C7]"
-              >
-                Продлить абонемент
-              </button>
-            )}
+            <button
+              type="button"
+              onClick={() => setActiveTab('payments')}
+              className={`cursor-pointer rounded-lg px-2.5 py-1 font-semibold transition-colors ${
+                data.total_remaining_lessons <= 1
+                  ? 'bg-[#FFFBEB] text-[#92400E] hover:bg-[#FEF3C7]'
+                  : 'bg-[#FDF4ED] text-[#C86D2D] hover:bg-[#FCE8D8]'
+              }`}
+            >
+              {data.total_remaining_lessons <= 1 ? 'Продлить абонемент' : 'Докупить абонемент'}
+            </button>
           </div>
         </motion.div>
 

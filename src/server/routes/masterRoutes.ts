@@ -45,6 +45,13 @@ import {
   attachReceiptUrl,
   createManualPayment,
 } from '../services/paymentService.ts';
+import { parseSpreadsheetBufferToGrid } from '../services/spreadsheetParser.ts';
+import {
+  normalizePhoneRu,
+  normalizeVkContact,
+  parseBirthDateAndAge,
+  parseTableGrid,
+} from '../../utils/moyklassParser.ts';
 
 const ALLOWED_RECEIPT_EXTS = new Set(['.pdf', '.png', '.jpg', '.jpeg', '.webp']);
 const ALLOWED_RECEIPT_MIMES = new Set([
@@ -63,6 +70,30 @@ const ALLOWED_LEGAL_MIMES = new Set([
   'image/jpeg',
   'image/webp',
 ]);
+
+const ALLOWED_SPREADSHEET_EXTS = new Set(['.xlsx', '.xls', '.csv', '.tsv', '.txt']);
+
+const spreadsheetUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: {
+    fileSize: 5_000_000, // 5 MB max
+    files: 1,
+    fields: 5,
+  },
+  fileFilter: (_req, file, cb) => {
+    const ext = path.extname(file.originalname).toLowerCase();
+    if (!ALLOWED_SPREADSHEET_EXTS.has(ext)) {
+      cb(
+        new HttpError(
+          400,
+          'Поддерживаются только таблицы форматов .xlsx, .xls, .csv, .tsv или .txt размером до 5 МБ'
+        )
+      );
+      return;
+    }
+    cb(null, true);
+  },
+});
 
 function decodeUploadedFilename(raw: string): string {
   if (!raw) return 'receipt';
@@ -307,7 +338,7 @@ masterRouter.get('/dashboard', (_req, res, next) => {
       .prepare(
         `SELECT b.id, b.lesson_id, b.child_id, b.status, b.is_charged, b.charge_amount, b.is_makeup, b.updated_at,
                 c.name AS child_name, c.age AS child_age, f.id AS family_id, f.parent_name, f.phone,
-                f.email, f.max_contact, f.access_token
+                f.email, f.max_contact, f.vk_contact, f.access_token
          FROM bookings b
          JOIN children c ON c.id = b.child_id
          JOIN families f ON f.id = c.family_id
@@ -323,12 +354,13 @@ masterRouter.get('/dashboard', (_req, res, next) => {
       is_makeup: number;
       updated_at: string;
       child_name: string;
-      child_age: number;
+      child_age: number | null;
       family_id: number;
       parent_name: string;
       phone: string;
       email: string;
       max_contact: string;
+      vk_contact: string;
       access_token: string;
     }>;
 
@@ -349,7 +381,7 @@ masterRouter.get('/dashboard', (_req, res, next) => {
       .prepare(
         `SELECT w.id, w.lesson_id, w.child_id, w.status, w.created_at,
                 c.name AS child_name, c.age AS child_age, f.id AS family_id,
-                f.parent_name, f.phone, f.email, f.max_contact, f.access_token
+                f.parent_name, f.phone, f.email, f.max_contact, f.vk_contact, f.access_token
          FROM waitlist w
          JOIN children c ON c.id = w.child_id
          JOIN families f ON f.id = c.family_id
@@ -361,7 +393,7 @@ masterRouter.get('/dashboard', (_req, res, next) => {
       lesson_id: number;
       family_id: number;
       child_id: number;
-      child_age: number;
+      child_age: number | null;
       status: string;
       created_at: string;
       child_name: string;
@@ -369,12 +401,13 @@ masterRouter.get('/dashboard', (_req, res, next) => {
       phone: string;
       email: string;
       max_contact: string;
+      vk_contact: string;
       access_token: string;
     }>;
 
     const families = db
       .prepare(
-        'SELECT id, parent_name, phone, email, max_contact, access_token, money_balance, created_at FROM families ORDER BY id ASC'
+        'SELECT id, parent_name, phone, email, max_contact, vk_contact, access_token, money_balance, created_at FROM families ORDER BY id ASC'
       )
       .all() as Array<{
       id: number;
@@ -382,18 +415,20 @@ masterRouter.get('/dashboard', (_req, res, next) => {
       phone: string;
       email: string;
       max_contact: string;
+      vk_contact: string;
       access_token: string;
       money_balance: number;
       created_at: string;
     }>;
 
     const children = db
-      .prepare('SELECT id, family_id, name, age, notes FROM children ORDER BY id ASC')
+      .prepare('SELECT id, family_id, name, age, birth_date, notes FROM children ORDER BY id ASC')
       .all() as Array<{
       id: number;
       family_id: number;
       name: string;
-      age: number;
+      age: number | null;
+      birth_date: string;
       notes: string | null;
     }>;
 
@@ -810,17 +845,25 @@ masterRouter.post('/waitlist/:waitlistId/convert', (req, res, next) => {
 masterRouter.post('/families', (req, res, next) => {
   try {
     const parentName = sanitizePlainText(req.body?.parent_name, 120);
-    const phone = sanitizePlainText(req.body?.phone, 30);
+    const phone = normalizePhoneRu(req.body?.phone) || sanitizePlainText(req.body?.phone, 30);
     const email = sanitizePlainText(req.body?.email, 120);
     const maxContact = sanitizePlainText(req.body?.max_contact, 120);
+    const vkContact = normalizeVkContact(req.body?.vk_contact);
     const childName = sanitizePlainText(req.body?.child_name, 80);
-    const childAge = Number(req.body?.child_age ?? 8);
+    const fromBirth = parseBirthDateAndAge(req.body?.child_birth_date);
+    const rawAge = req.body?.child_age;
+    const childAge =
+      fromBirth.age !== null
+        ? fromBirth.age
+        : rawAge === '' || rawAge === null || rawAge === undefined
+          ? null
+          : Number(rawAge);
     const childNotes = sanitizePlainText(req.body?.child_notes, 300) || null;
 
     if (!parentName || phone.length < 5 || !childName) {
       throw new HttpError(400, 'Укажите ФИО родителя, корректный телефон и имя ученика');
     }
-    if (!Number.isInteger(childAge) || childAge < 3 || childAge > 99) {
+    if (childAge !== null && (!Number.isInteger(childAge) || childAge < 3 || childAge > 99)) {
       throw new HttpError(400, 'Возраст ученика должен быть от 3 до 99 лет');
     }
 
@@ -829,15 +872,16 @@ masterRouter.post('/families', (req, res, next) => {
       const nowIso = new Date().toISOString();
       const famRes = db
         .prepare(
-          'INSERT INTO families (parent_name, phone, email, max_contact, access_token, money_balance, created_at) VALUES (?, ?, ?, ?, ?, 0, ?)'
+          'INSERT INTO families (parent_name, phone, email, max_contact, vk_contact, access_token, money_balance, created_at) VALUES (?, ?, ?, ?, ?, ?, 0, ?)'
         )
-        .run(parentName, phone, email, maxContact, token, nowIso);
+        .run(parentName, phone, email, maxContact, vkContact, token, nowIso);
       const familyId = Number(famRes.lastInsertRowid);
 
-      db.prepare('INSERT INTO children (family_id, name, age, notes) VALUES (?, ?, ?, ?)').run(
+      db.prepare('INSERT INTO children (family_id, name, age, birth_date, notes) VALUES (?, ?, ?, ?, ?)').run(
         familyId,
         childName,
         childAge,
+        fromBirth.birthDate,
         childNotes
       );
 
@@ -861,15 +905,27 @@ masterRouter.put('/families/:familyId/profile', (req, res, next) => {
   try {
     const familyId = parsePositiveIntId(req.params.familyId, 'Некорректный ID семьи');
     const parentName = sanitizePlainText(req.body?.parent_name, 120);
-    const phone = sanitizePlainText(req.body?.phone, 30);
+    const phoneRaw = sanitizePlainText(req.body?.phone, 30);
+    const phone = phoneRaw ? normalizePhoneRu(phoneRaw) || phoneRaw : '';
     const email = sanitizePlainText(req.body?.email, 120);
     const maxContact = sanitizePlainText(req.body?.max_contact, 120);
+    const vkContact = normalizeVkContact(req.body?.vk_contact);
     const childId = req.body?.child_id ? Number(req.body.child_id) : null;
     const childName = sanitizePlainText(req.body?.child_name, 80);
-    const childAge = req.body?.child_age !== undefined ? Number(req.body.child_age) : null;
+    const fromBirth = parseBirthDateAndAge(req.body?.child_birth_date);
+    const rawAge = req.body?.child_age;
+    const childAge =
+      fromBirth.age !== null
+        ? fromBirth.age
+        : rawAge === '' || rawAge === null || rawAge === undefined
+          ? null
+          : Number(rawAge);
 
-    if (!parentName || phone.length < 3) {
-      throw new HttpError(400, 'Укажите ФИО и телефон');
+    if (!parentName && !childName) {
+      throw new HttpError(400, 'Укажите ФИО родителя или имя ученика');
+    }
+    if (childAge !== null && (!Number.isInteger(childAge) || childAge < 3 || childAge > 99)) {
+      throw new HttpError(400, 'Возраст ученика должен быть от 3 до 99 лет');
     }
 
     const db = getDb();
@@ -879,13 +935,14 @@ masterRouter.put('/families/:familyId/profile', (req, res, next) => {
     }
 
     db.prepare(
-      'UPDATE families SET parent_name = ?, phone = ?, email = ?, max_contact = ? WHERE id = ?'
-    ).run(parentName, phone, email, maxContact, familyId);
+      'UPDATE families SET parent_name = ?, phone = ?, email = ?, max_contact = ?, vk_contact = ? WHERE id = ?'
+    ).run(parentName, phone, email, maxContact, vkContact, familyId);
 
-    if (childId && childName && childAge !== null && Number.isInteger(childAge) && childAge >= 3 && childAge <= 99) {
-      db.prepare('UPDATE children SET name = ?, age = ? WHERE id = ? AND family_id = ?').run(
+    if (childId && childName) {
+      db.prepare('UPDATE children SET name = ?, age = ?, birth_date = ? WHERE id = ? AND family_id = ?').run(
         childName,
         childAge,
+        fromBirth.birthDate,
         childId,
         familyId
       );
@@ -1386,11 +1443,59 @@ masterRouter.put('/password', (req, res, next) => {
   }
 });
 
+masterRouter.post(
+  '/import-parse-file',
+  spreadsheetUpload.single('file'),
+  (req, res, next) => {
+    try {
+      if (!req.file || !req.file.buffer) {
+        throw new HttpError(400, 'Выберите файл таблицы (.xlsx, .xls, .csv или .tsv)');
+      }
+      const ext = path.extname(req.file.originalname).toLowerCase();
+      const decodedName = decodeUploadedFilename(req.file.originalname);
+
+      let grid: string[][];
+      try {
+        grid = parseSpreadsheetBufferToGrid(req.file.buffer, ext);
+      } catch (parseErr) {
+        throw new HttpError(
+          400,
+          parseErr instanceof Error
+            ? parseErr.message
+            : 'Не удалось прочитать файл таблицы. Проверьте формат .xlsx, .xls, .csv или .tsv.'
+        );
+      }
+
+      const parsed = parseTableGrid(grid);
+      if (parsed.rows.length === 0) {
+        throw new HttpError(
+          400,
+          'В файле не найдено ни одной строки с данными учеников. Проверьте содержимое таблицы.'
+        );
+      }
+
+      res.json({
+        ok: true,
+        file_name: decodedName,
+        rows: parsed.rows.slice(0, 2000),
+        total_rows: parsed.rows.length,
+        detected_columns: parsed.detectedColumns,
+        ignored_columns: parsed.ignoredColumns,
+      });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
 masterRouter.post('/import-csv', (req, res, next) => {
   try {
     const csvText = String(req.body?.csv_text ?? '');
     const rows = Array.isArray(req.body?.rows) ? req.body.rows : undefined;
     const result = importClientsFromCsv(csvText, rows);
+    console.log(
+      `[Ясна Импорт] Сохранено в SQLite (${config.databasePath}): новых семей ${result.importedFamilies}, новых детей ${result.importedChildren}, всего обработано строк ${result.importedLinks.length}`
+    );
     res.json({ ok: true, ...result });
   } catch (err) {
     next(err);

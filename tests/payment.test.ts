@@ -21,6 +21,7 @@ const {
 const { exportClientsCsv, createDatabaseBackupFile } = await import(
   '../src/server/services/exportService.ts'
 );
+const { calculateCheckoutPricing } = await import('../src/utils/pricing.ts');
 
 describe('YooKassa payment creation, verification, idempotency & exports', () => {
   beforeAll(() => {
@@ -151,5 +152,82 @@ describe('YooKassa payment creation, verification, idempotency & exports', () =>
     } finally {
       backup.cleanup();
     }
+  });
+
+  it('applies -200 RUB per child discount on Trial and Single tariffs for 2+ children', () => {
+    const trial = { title: 'Пробное занятие', price: 1000, lessons_count: 1 };
+    const single = { title: 'Разовое занятие', price: 1600, lessons_count: 1 };
+    const sub4 = { title: 'Абонемент на 4 занятия', price: 5500, lessons_count: 4 };
+
+    // 1 child -> no discount
+    expect(calculateCheckoutPricing(trial, 1)).toMatchObject({
+      finalTotalPrice: 1000,
+      totalDiscount: 0,
+      hasMultiChildDiscount: false,
+    });
+    expect(calculateCheckoutPricing(single, 1)).toMatchObject({
+      finalTotalPrice: 1600,
+      totalDiscount: 0,
+      hasMultiChildDiscount: false,
+    });
+
+    // 2 children -> -200 RUB per child on Trial & Single
+    expect(calculateCheckoutPricing(trial, 2)).toMatchObject({
+      baseTotalPrice: 2000,
+      discountPerChild: 200,
+      discountedUnitPrice: 800,
+      totalDiscount: 400,
+      finalTotalPrice: 1600,
+      totalLessons: 2,
+      hasMultiChildDiscount: true,
+    });
+    expect(calculateCheckoutPricing(single, 2)).toMatchObject({
+      baseTotalPrice: 3200,
+      discountPerChild: 200,
+      discountedUnitPrice: 1400,
+      totalDiscount: 400,
+      finalTotalPrice: 2800,
+      totalLessons: 2,
+      hasMultiChildDiscount: true,
+    });
+
+    // 3 children -> -200 RUB per child on Trial & Single
+    expect(calculateCheckoutPricing(trial, 3)).toMatchObject({
+      baseTotalPrice: 3000,
+      discountPerChild: 200,
+      discountedUnitPrice: 800,
+      totalDiscount: 600,
+      finalTotalPrice: 2400,
+      totalLessons: 3,
+      hasMultiChildDiscount: true,
+    });
+
+    // Subscription 4 -> -1000 RUB per child (4500 instead of 5500 -> 9000 for 2 children, 13500 for 3 children)
+    expect(calculateCheckoutPricing(sub4, 1)).toMatchObject({
+      baseTotalPrice: 5500,
+      discountPerChild: 0,
+      totalDiscount: 0,
+      finalTotalPrice: 5500,
+      totalLessons: 4,
+      hasMultiChildDiscount: false,
+    });
+    expect(calculateCheckoutPricing(sub4, 2)).toMatchObject({
+      baseTotalPrice: 11000,
+      discountPerChild: 1000,
+      discountedUnitPrice: 4500,
+      totalDiscount: 2000,
+      finalTotalPrice: 9000,
+      totalLessons: 8,
+      hasMultiChildDiscount: true,
+    });
+    expect(calculateCheckoutPricing(sub4, 3)).toMatchObject({
+      baseTotalPrice: 16500,
+      discountPerChild: 1000,
+      discountedUnitPrice: 4500,
+      totalDiscount: 3000,
+      finalTotalPrice: 13500,
+      totalLessons: 12,
+      hasMultiChildDiscount: true,
+    });
   });
 });

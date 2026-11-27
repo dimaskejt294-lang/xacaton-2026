@@ -5,7 +5,7 @@ import http from 'node:http';
 import path from 'node:path';
 import { createServer as createViteServer } from 'vite';
 import { config } from './src/server/config.ts';
-import { getDb, HttpError } from './src/server/db.ts';
+import { closeDb, getDb, HttpError } from './src/server/db.ts';
 import { masterRouter } from './src/server/routes/masterRoutes.ts';
 import { parentRouter } from './src/server/routes/parentRoutes.ts';
 import { publicRouter } from './src/server/routes/publicRoutes.ts';
@@ -41,7 +41,7 @@ async function bootstrap(): Promise<void> {
   });
 
   app.use(cookieParser());
-  app.use(express.json({ limit: '2mb' }));
+  app.use(express.json({ limit: '5mb' }));
   app.use('/api', (_req, res, next) => {
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
     res.setHeader('Pragma', 'no-cache');
@@ -133,8 +133,27 @@ async function bootstrap(): Promise<void> {
 
   httpServer.listen(config.port, '0.0.0.0', () => {
     console.log(`[Ясна] Сервер запущен на http://0.0.0.0:${config.port}`);
+    console.log(`[Ясна] База данных SQLite: ${config.databasePath}`);
     startReminderScheduler();
   });
+
+  let shuttingDown = false;
+  const gracefulShutdown = (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`[Ясна] Получен сигнал ${signal}, сохраняем и закрываем SQLite...`);
+    httpServer.close(() => {
+      closeDb();
+      process.exit(0);
+    });
+    setTimeout(() => {
+      closeDb();
+      process.exit(0);
+    }, 5000).unref();
+  };
+
+  process.on('SIGINT', () => gracefulShutdown('SIGINT'));
+  process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
 }
 
 bootstrap().catch((err) => {

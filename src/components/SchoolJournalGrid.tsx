@@ -6,19 +6,33 @@ import { formatDateTimeRu, getSurgutDateParts, pluralizeYears } from '../utils/f
 interface SchoolJournalGridProps {
   lessons: MasterLesson[];
   families: MasterFamily[];
+  paidFamilyIds?: Set<number>;
   onMarkStatus: (bookingId: number, status: BookingStatus, reason?: string) => Promise<void>;
   onEnrollChild: (lessonId: number, childId: number) => Promise<void>;
   onSelectStudent?: (familyId: number, childId?: number) => void;
 }
 
+type JournalQuickFilter = 'all' | 'active' | 'with_bookings' | 'has_lessons' | 'needs_renewal';
+type JournalSortMode = 'active_first' | 'alpha';
+
 interface StudentRow {
   childId: number;
   childName: string;
-  childAge: number;
+  childAge: number | null;
+  childNotes: string | null;
   familyId: number;
   parentName: string;
+  phone: string;
+  vkContact: string;
+  email: string;
   remainingLessons: number;
   needsRenewal: boolean;
+  isActive: boolean;
+  hasAnyBooking: boolean;
+}
+
+function normalizeSearch(value: string): string {
+  return value.toLowerCase().replace(/ё/g, 'е').trim();
 }
 
 interface SelectedCell {
@@ -66,11 +80,15 @@ function cellStyleClasses(status: BookingStatus): string {
 export const SchoolJournalGrid: React.FC<SchoolJournalGridProps> = ({
   lessons,
   families,
+  paidFamilyIds,
   onMarkStatus,
   onEnrollChild,
   onSelectStudent,
 }) => {
   const [search, setSearch] = useState('');
+  const [quickFilter, setQuickFilter] = useState<JournalQuickFilter>('all');
+  const [sortMode, setSortMode] = useState<JournalSortMode>('active_first');
+  const [visibleLimit, setVisibleLimit] = useState(30);
   const [showCanceledLessons, setShowCanceledLessons] = useState(false);
   const [selectedCell, setSelectedCell] = useState<SelectedCell | null>(null);
   const [cellReason, setCellReason] = useState('');
@@ -83,55 +101,107 @@ export const SchoolJournalGrid: React.FC<SchoolJournalGridProps> = ({
       .sort((a, b) => new Date(a.start_time).getTime() - new Date(b.start_time).getTime());
   }, [lessons, showCanceledLessons]);
 
-  const students = useMemo<StudentRow[]>(() => {
-    const query = search.trim().toLowerCase();
-    const list: StudentRow[] = [];
-    for (const fam of families) {
-      for (const child of fam.children) {
-        if (
-          query &&
-          !child.name.toLowerCase().includes(query) &&
-          !fam.parent_name.toLowerCase().includes(query)
-        ) {
-          continue;
-        }
-        list.push({
-          childId: child.id,
-          childName: child.name,
-          childAge: child.age,
-          familyId: fam.id,
-          parentName: fam.parent_name,
-          remainingLessons: fam.remaining_lessons,
-          needsRenewal: fam.needs_renewal,
-        });
-      }
-    }
-    return list.sort((a, b) => a.childName.localeCompare(b.childName, 'ru'));
-  }, [families, search]);
-
   // Build fast lookup map: `${childId}:${lessonId}` -> booking (prefer active booking over canceled)
-  const bookingCellMap = useMemo(() => {
+  const { bookingCellMap, recentChildIds, bookedChildIds } = useMemo(() => {
     const map = new Map<string, MasterLessonBooking>();
+    const recent = new Set<number>();
+    const booked = new Set<number>();
+    const threeMonthsAgoMs = Date.now() - 90 * 24 * 60 * 60 * 1000;
+
     for (const lesson of lessons) {
+      const lessonMs = Date.parse(lesson.start_time);
+      const isRecent = Number.isFinite(lessonMs) && lessonMs >= threeMonthsAgoMs;
       for (const b of lesson.bookings) {
         const key = `${b.child_id}:${lesson.id}`;
         const existing = map.get(key);
         if (!existing || (existing.status === 'canceled' && b.status !== 'canceled')) {
           map.set(key, b);
         }
+        if (b.status !== 'canceled') {
+          booked.add(b.child_id);
+        }
+        if (isRecent && (b.status === 'attended' || b.status === 'booked')) {
+          recent.add(b.child_id);
+        }
       }
     }
-    return map;
+    return { bookingCellMap: map, recentChildIds: recent, bookedChildIds: booked };
   }, [lessons]);
+
+  const allStudents = useMemo<StudentRow[]>(() => {
+    const list: StudentRow[] = [];
+    for (const fam of families) {
+      const hasPaid = Boolean(paidFamilyIds?.has(fam.id));
+      const hasLessons = fam.remaining_lessons > 0;
+      for (const child of fam.children) {
+        const isActive = recentChildIds.has(child.id) || hasPaid || hasLessons;
+        list.push({
+          childId: child.id,
+          childName: child.name,
+          childAge: child.age,
+          childNotes: child.notes,
+          familyId: fam.id,
+          parentName: fam.parent_name,
+          phone: fam.phone,
+          vkContact: fam.vk_contact ?? '',
+          email: fam.email ?? '',
+          remainingLessons: fam.remaining_lessons,
+          needsRenewal: fam.needs_renewal,
+          isActive,
+          hasAnyBooking: bookedChildIds.has(child.id),
+        });
+      }
+    }
+    return list;
+  }, [families, paidFamilyIds, recentChildIds, bookedChildIds]);
+
+  const students = useMemo<StudentRow[]>(() => {
+    const tokens = normalizeSearch(search).split(/\s+/).filter(Boolean);
+
+    const filtered = allStudents.filter((s) => {
+      if (quickFilter === 'active' && !s.isActive) return false;
+      if (quickFilter === 'with_bookings' && !s.hasAnyBooking) return false;
+      if (quickFilter === 'has_lessons' && s.remainingLessons <= 0) return false;
+      if (quickFilter === 'needs_renewal' && !s.needsRenewal) return false;
+
+      if (tokens.length === 0) return true;
+      const phoneDigits = (s.phone || '').replace(/\D/g, '');
+      const haystack = normalizeSearch(
+        [s.childName, s.parentName, s.phone, phoneDigits, s.vkContact, s.email, s.childNotes ?? ''].join(
+          ' '
+        )
+      );
+      return tokens.every((tok) => {
+        if (haystack.includes(tok)) return true;
+        const digits = tok.replace(/\D/g, '');
+        if (digits.length >= 3 && phoneDigits.includes(digits)) return true;
+        return false;
+      });
+    });
+
+    filtered.sort((a, b) => {
+      if (sortMode === 'active_first' && a.isActive !== b.isActive) {
+        return a.isActive ? -1 : 1;
+      }
+      return a.childName.localeCompare(b.childName, 'ru', { sensitivity: 'base' });
+    });
+
+    return filtered;
+  }, [allStudents, search, quickFilter, sortMode]);
+
+  const visibleStudents = useMemo(
+    () => students.slice(0, visibleLimit),
+    [students, visibleLimit]
+  );
 
   const activeSelection = useMemo(() => {
     if (!selectedCell) return null;
-    const student = students.find((s) => s.childId === selectedCell.childId);
+    const student = allStudents.find((s) => s.childId === selectedCell.childId);
     const lesson = sortedLessons.find((l) => l.id === selectedCell.lessonId);
     if (!student || !lesson) return null;
     const booking = bookingCellMap.get(`${student.childId}:${lesson.id}`) ?? null;
     return { student, lesson, booking };
-  }, [selectedCell, students, sortedLessons, bookingCellMap]);
+  }, [selectedCell, allStudents, sortedLessons, bookingCellMap]);
 
   const handleActionStatus = async (bookingId: number, status: BookingStatus) => {
     setBusyCell(true);
@@ -171,21 +241,7 @@ export const SchoolJournalGrid: React.FC<SchoolJournalGridProps> = ({
             </p>
           </div>
 
-          <div className="flex flex-wrap items-center gap-3">
-            <div className="relative">
-              <Search
-                className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-[#9CA3AF]"
-                strokeWidth={1.5}
-              />
-              <input
-                type="text"
-                value={search}
-                onChange={(e) => setSearch(e.target.value)}
-                placeholder="Поиск ученика или родителя..."
-                className="min-h-[40px] w-60 rounded-xl border border-[#E5E7EB] bg-[#F9FAFB] pr-3 pl-9 text-xs text-[#111827] focus:border-[#C86D2D] focus:bg-white focus:outline-none"
-              />
-            </div>
-
+          <div className="flex flex-wrap items-center gap-2.5">
             <label className="inline-flex min-h-[40px] cursor-pointer items-center gap-2 rounded-xl border border-[#E5E7EB] bg-[#F9FAFB] px-3 text-xs font-medium text-[#111827]">
               <input
                 type="checkbox"
@@ -195,6 +251,97 @@ export const SchoolJournalGrid: React.FC<SchoolJournalGridProps> = ({
               />
               Отменённые занятия
             </label>
+          </div>
+        </div>
+
+        {/* Full-width Search & Quick Filters for Large Student Lists */}
+        <div className="mt-4 space-y-2.5 border-t border-[#F3F4F6] pt-4">
+          <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center">
+            <div className="relative flex-1">
+              <Search
+                className="pointer-events-none absolute top-1/2 left-3.5 h-4 w-4 -translate-y-1/2 text-[#9CA3AF]"
+                strokeWidth={1.75}
+              />
+              <input
+                type="text"
+                value={search}
+                onChange={(e) => {
+                  setSearch(e.target.value);
+                  setVisibleLimit(30);
+                }}
+                placeholder="Поиск по фамилии, имени ребёнка, родителю, телефону или ВК..."
+                className="min-h-[42px] w-full rounded-xl border border-[#E5E7EB] bg-[#F9FAFB] pr-9 pl-10 text-sm text-[#111827] placeholder:text-[#9CA3AF] focus:border-[#C86D2D] focus:bg-white focus:outline-none"
+              />
+              {search && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSearch('');
+                    setVisibleLimit(30);
+                  }}
+                  aria-label="Очистить поиск"
+                  className="absolute top-1/2 right-2.5 inline-flex h-7 w-7 -translate-y-1/2 cursor-pointer items-center justify-center rounded-lg text-[#6B7280] hover:bg-[#F3F4F6] hover:text-[#111827]"
+                >
+                  <X className="h-4 w-4" strokeWidth={1.75} />
+                </button>
+              )}
+            </div>
+
+            <div className="flex items-center gap-2">
+              <span className="text-xs font-medium text-[#6B7280] tabular-nums">
+                Найдено: <strong className="text-[#111827]">{students.length}</strong> из{' '}
+                {allStudents.length}
+              </span>
+              <button
+                type="button"
+                onClick={() =>
+                  setSortMode((prev) => (prev === 'active_first' ? 'alpha' : 'active_first'))
+                }
+                className="min-h-[40px] cursor-pointer rounded-xl border border-[#E5E7EB] bg-[#F9FAFB] px-3 text-xs font-medium text-[#374151] hover:bg-[#F3F4F6]"
+              >
+                {sortMode === 'active_first' ? 'Сначала активные' : 'По алфавиту А–Я'}
+              </button>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1.5">
+            {(
+              [
+                { id: 'all', label: `Все (${allStudents.length})` },
+                {
+                  id: 'active',
+                  label: `Активные (${allStudents.filter((s) => s.isActive).length})`,
+                },
+                {
+                  id: 'with_bookings',
+                  label: `С записями (${allStudents.filter((s) => s.hasAnyBooking).length})`,
+                },
+                {
+                  id: 'has_lessons',
+                  label: `С остатком (${allStudents.filter((s) => s.remainingLessons > 0).length})`,
+                },
+                {
+                  id: 'needs_renewal',
+                  label: `Нужно продлить (${allStudents.filter((s) => s.needsRenewal).length})`,
+                },
+              ] as const
+            ).map((f) => (
+              <button
+                key={f.id}
+                type="button"
+                onClick={() => {
+                  setQuickFilter(f.id);
+                  setVisibleLimit(30);
+                }}
+                className={`cursor-pointer rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors tabular-nums ${
+                  quickFilter === f.id
+                    ? 'border-[#C86D2D] bg-[#FDF4ED] text-[#C86D2D]'
+                    : 'border-[#E5E7EB] bg-white text-[#6B7280] hover:bg-[#F9FAFB] hover:text-[#111827]'
+                }`}
+              >
+                {f.label}
+              </button>
+            ))}
           </div>
         </div>
 
@@ -397,7 +544,7 @@ export const SchoolJournalGrid: React.FC<SchoolJournalGridProps> = ({
               </tr>
             </thead>
             <tbody className="divide-y divide-[#E5E7EB]">
-              {students.map((student, index) => {
+              {visibleStudents.map((student, index) => {
                 let attendedCount = 0;
                 let missedCount = 0;
                 for (const lesson of sortedLessons) {
@@ -496,6 +643,25 @@ export const SchoolJournalGrid: React.FC<SchoolJournalGridProps> = ({
           </table>
         )}
       </div>
+
+      {students.length > visibleLimit && (
+        <div className="flex flex-wrap items-center justify-center gap-2">
+          <button
+            type="button"
+            onClick={() => setVisibleLimit((prev) => prev + 30)}
+            className="inline-flex min-h-[40px] cursor-pointer items-center gap-1.5 rounded-xl border border-[#E5E7EB] bg-white px-4 text-xs font-semibold text-[#111827] shadow-xs hover:bg-[#F9FAFB]"
+          >
+            Показать ещё 30 (показано {visibleStudents.length} из {students.length})
+          </button>
+          <button
+            type="button"
+            onClick={() => setVisibleLimit(students.length)}
+            className="inline-flex min-h-[40px] cursor-pointer items-center rounded-xl border border-[#E5E7EB] bg-[#F9FAFB] px-3.5 text-xs font-medium text-[#6B7280] hover:bg-[#F3F4F6] hover:text-[#111827]"
+          >
+            Показать всех ({students.length})
+          </button>
+        </div>
+      )}
     </div>
   );
 };

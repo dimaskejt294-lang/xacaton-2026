@@ -160,13 +160,23 @@ export function pluralizeLessons(count: number): string {
   return `${count} занятий`;
 }
 
-export function pluralizeYears(age: number): string {
+export function pluralizeYears(age: number | null | undefined): string {
+  if (age === null || age === undefined || !Number.isFinite(age)) {
+    return 'возраст не указан';
+  }
   const abs = Math.abs(age) % 100;
   const n1 = abs % 10;
   if (abs > 10 && abs < 20) return `${age} лет`;
   if (n1 > 1 && n1 < 5) return `${age} года`;
   if (n1 === 1) return `${age} год`;
   return `${age} лет`;
+}
+
+export function formatBirthDateRu(isoDate: string | null | undefined): string {
+  if (!isoDate) return '';
+  const m = isoDate.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!m) return isoDate;
+  return `${m[3]}.${m[2]}.${m[1]}`;
 }
 
 export function bookingStatusLabel(status: BookingStatus): string {

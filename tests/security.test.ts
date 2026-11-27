@@ -254,7 +254,14 @@ describe('Security: Anti-IDOR, token validation & revocation', () => {
     }
   });
 
-  it('rejects CSV import rows missing a phone number instead of inventing placeholder phones', () => {
-    expect(() => importClientsFromCsv('Иван Петров;;Петя;8;2')).toThrow(HttpError);
+  it('preserves empty phone numbers without inventing placeholders or merging unrelated families', () => {
+    const res = importClientsFromCsv('ФИО;Телефон\nПетя 8л;\nВася 9л;');
+    expect(res.importedFamilies).toBe(2);
+    expect(res.importedLinks).toHaveLength(2);
+    expect(res.importedLinks[0].phone).toBe('');
+    expect(res.importedLinks[1].phone).toBe('');
+    expect(res.importedLinks[0].family_id).not.toBe(res.importedLinks[1].family_id);
+    expect(res.importedLinks[0].access_token).not.toBe(res.importedLinks[1].access_token);
+    expect(() => importClientsFromCsv(';;;')).toThrow(HttpError);
   });
 });

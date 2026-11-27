@@ -5,6 +5,17 @@ import path from 'node:path';
 import { config } from '../config.ts';
 import { getDb, HttpError, runInTransaction } from '../db.ts';
 import { generateAccessToken } from '../security.ts';
+import {
+  cleanCellText,
+  extractNameAndAge,
+  getVkCanonicalKey,
+  normalizePhoneRu,
+  normalizeVkContact,
+  parseBirthDateAndAge,
+  parseDelimitedTextToGrid,
+  parseParentNameAndPhone,
+  parseTableGrid,
+} from '../../utils/moyklassParser.ts';
 
 function escapeCsvCell(value: unknown): string {
   const raw = value === null || value === undefined ? '' : String(value);
@@ -32,7 +43,7 @@ export function exportClientsCsv(): string {
   const rows = db
     .prepare(
       `SELECT f.id, f.parent_name, f.phone, f.money_balance, f.created_at,
-              COALESCE(GROUP_CONCAT(c.name || ' (' || c.age || ' л.)', ', '), '') AS children_list,
+              COALESCE(GROUP_CONCAT(CASE WHEN c.age IS NOT NULL THEN c.name || ' (' || c.age || ' л.)' ELSE c.name END, ', '), '') AS children_list,
               COALESCE((SELECT SUM(s.remaining_lessons) FROM subscriptions s WHERE s.family_id = f.id AND s.remaining_lessons > 0 AND s.expires_at > datetime('now')), 0) AS remaining_lessons
        FROM families f
        LEFT JOIN children c ON c.family_id = f.id
@@ -183,214 +194,140 @@ export function createDatabaseBackupFile(): { filePath: string; cleanup: () => v
 export interface MoyKlassImportRow {
   child_name?: string;
   parent_name?: string;
+  birth_date?: string;
+  age?: string | number | null;
   phone?: string;
+  vk_contact?: string;
   email?: string;
   max_contact?: string;
-  age?: string | number;
   remaining_lessons?: string | number;
-  money_balance?: string | number;
+  responsible_master?: string;
+  lead_source?: string;
 }
 
-function parseAgeOrBirthDate(raw: string | number | undefined): number {
-  if (raw === undefined || raw === null) return 10;
-  const str = String(raw).trim();
-  if (!str) return 10;
-  const num = Number(str.replace(/[^\d.]/g, ''));
-  if (/^\d{1,2}$/.test(str) && num >= 3 && num <= 99) {
-    return Math.round(num);
-  }
-  // Check DD.MM.YYYY or YYYY-MM-DD birth date from MoyKlass export
-  const dmyMatch = str.match(/^(\d{1,2})[./-](\d{1,2})[./-](\d{4})$/);
-  if (dmyMatch) {
-    const birthYear = Number(dmyMatch[3]);
-    const age = new Date().getFullYear() - birthYear;
-    if (age >= 3 && age <= 99) return age;
-  }
-  const ymdMatch = str.match(/^(\d{4})[./-](\d{1,2})[./-](\d{1,2})/);
-  if (ymdMatch) {
-    const birthYear = Number(ymdMatch[1]);
-    const age = new Date().getFullYear() - birthYear;
-    if (age >= 3 && age <= 99) return age;
-  }
-  if (Number.isFinite(num) && num >= 3 && num <= 99) {
-    return Math.round(num);
-  }
-  return 10;
+export interface ImportedStudentLink {
+  family_id: number;
+  child_name: string;
+  parent_name: string;
+  phone: string;
+  access_token: string;
 }
 
-function splitTableLine(line: string): string[] {
-  const delimiter = line.includes('\t') ? '\t' : line.includes(';') ? ';' : ',';
-  return line.split(delimiter).map((c) => c.trim().replace(/^"|"$/g, ''));
+function buildImportChildNotes(responsibleMaster: string, leadSource: string): string {
+  const parts: string[] = [];
+  if (responsibleMaster) {
+    parts.push(`Отв. мастер: ${responsibleMaster}`);
+  }
+  if (leadSource) {
+    parts.push(`Источник: ${leadSource}`);
+  }
+  return parts.length > 0 ? parts.join(' · ') : 'Импортировано из МойКласс';
 }
 
 export function importClientsFromCsv(
   csvText: string,
   structuredRows?: MoyKlassImportRow[]
-): { importedFamilies: number; importedChildren: number } {
+): {
+  importedFamilies: number;
+  importedChildren: number;
+  importedLinks: ImportedStudentLink[];
+} {
   const parsedRows: Array<{
     parentName: string;
     childName: string;
     phone: string;
+    vkContact: string;
+    vkKey: string;
     email: string;
     maxContact: string;
-    childAge: number;
+    birthDate: string;
+    childAge: number | null;
     lessons: number;
-    balance: number;
+    notes: string;
   }> = [];
 
   if (Array.isArray(structuredRows) && structuredRows.length > 0) {
-    if (structuredRows.length > 500) {
-      throw new HttpError(400, 'За один импорт можно загрузить не более 500 строк');
+    if (structuredRows.length > 2000) {
+      throw new HttpError(400, 'За один импорт можно загрузить не более 2000 строк');
     }
     for (const r of structuredRows) {
-      const rawChild = String(r.child_name ?? '').replace(/[\u0000-\u001F\u007F]/g, ' ').trim().slice(0, 80);
-      const rawParent = String(r.parent_name ?? '').replace(/[\u0000-\u001F\u007F]/g, ' ').trim().slice(0, 120);
-      const childName = rawChild || rawParent;
-      const parentName = rawParent || rawChild;
-      const phone = String(r.phone ?? '').replace(/[\u0000-\u001F\u007F]/g, ' ').trim().slice(0, 30);
-      const email = String(r.email ?? '').replace(/[\u0000-\u001F\u007F]/g, ' ').trim().slice(0, 120);
-      const maxContact = String(r.max_contact ?? '').replace(/[\u0000-\u001F\u007F]/g, ' ').trim().slice(0, 120);
-      const childAge = parseAgeOrBirthDate(r.age);
+      const extractedChild = extractNameAndAge(r.child_name ?? '');
+      const parsedParent = parseParentNameAndPhone(r.parent_name ?? '');
+      const childName = extractedChild.name || parsedParent.parentName;
+      if (!childName) continue;
+
+      // Preserve empty parentName if not explicitly provided
+      const parentName = parsedParent.parentName;
+      const phone = normalizePhoneRu(r.phone ?? '') || parsedParent.phone;
+      const vkContact = normalizeVkContact(r.vk_contact ?? '');
+      const vkKey = getVkCanonicalKey(vkContact);
+      const email = cleanCellText(r.email ?? '', 120);
+      const maxContact = cleanCellText(r.max_contact ?? '', 120);
+
+      const fromBirth = parseBirthDateAndAge(r.birth_date);
+      const fromAge = parseBirthDateAndAge(r.age ?? undefined);
+      const birthDate = fromBirth.birthDate || fromAge.birthDate;
+      const childAge = fromBirth.age ?? fromAge.age ?? extractedChild.age;
+
+      // Only accept reasonable manual lesson counts entered in the UI (never financial sums like 28500)
       const lessonsNum = Number(String(r.remaining_lessons ?? '0').replace(/[^\d-]/g, ''));
-      const balanceNum = Number(String(r.money_balance ?? '0').replace(',', '.').replace(/[^\d.-]/g, ''));
-      if (!childName || phone.length < 5) continue;
+      const lessons =
+        Number.isFinite(lessonsNum) && lessonsNum > 0 && lessonsNum <= 200
+          ? Math.round(lessonsNum)
+          : 0;
+
+      const responsibleMaster = cleanCellText(r.responsible_master ?? '', 80);
+      const leadSource = cleanCellText(r.lead_source ?? '', 80);
+
       parsedRows.push({
         parentName,
-        childName,
+        childName: childName.slice(0, 80),
         phone,
+        vkContact,
+        vkKey,
         email,
         maxContact,
+        birthDate,
         childAge,
-        lessons: Number.isFinite(lessonsNum) && lessonsNum > 0 ? Math.round(lessonsNum) : 0,
-        balance: Number.isFinite(balanceNum) ? balanceNum : 0,
+        lessons,
+        notes: buildImportChildNotes(responsibleMaster, leadSource),
       });
     }
   } else {
-    if (csvText.length > 100_000) {
-      throw new HttpError(400, 'Размер таблицы не должен превышать 100 КБ');
+    if (csvText.length > 1_000_000) {
+      throw new HttpError(400, 'Размер таблицы не должен превышать 1 МБ');
     }
-
-    const lines = csvText
-      .replace(/^\uFEFF/, '')
-      .split(/\r?\n/)
-      .map((l) => l.trim())
-      .filter((l) => l.length > 0);
-
-    if (lines.length === 0) {
+    const grid = parseDelimitedTextToGrid(csvText);
+    if (grid.length === 0) {
       throw new HttpError(400, 'Таблица для импорта пуста');
     }
-    if (lines.length > 500) {
-      throw new HttpError(400, 'За один импорт можно загрузить не более 500 строк');
+    if (grid.length > 2005) {
+      throw new HttpError(400, 'За один импорт можно загрузить не более 2000 строк');
     }
 
-    const firstCols = splitTableLine(lines[0]);
-    const hasHeader = firstCols.some((c) =>
-      /фио|имя|ученик|клиент|родител|заказчик|телефон|phone|email|почта|возраст|рожд|остаток|абонем|баланс/i.test(
-        c
-      )
-    );
-
-    let idxChild = -1;
-    let idxParent = -1;
-    let idxPhone = -1;
-    let idxEmail = -1;
-    let idxMax = -1;
-    let idxAge = -1;
-    let idxLessons = -1;
-    let idxBalance = -1;
-
-    if (hasHeader) {
-      firstCols.forEach((col, idx) => {
-        const h = col.toLowerCase();
-        if (idxChild === -1 && /ученик|реб[её]нок|клиент|фио|имя/.test(h) && !/родител|заказчик|ответствен/.test(h)) {
-          idxChild = idx;
-        } else if (idxParent === -1 && /родител|заказчик|ответствен|контакт/.test(h)) {
-          idxParent = idx;
-        } else if (idxPhone === -1 && /телефон|phone|моб|номер/.test(h) && !/max|макс/.test(h)) {
-          idxPhone = idx;
-        } else if (idxEmail === -1 && /email|e-mail|почт|mail/.test(h)) {
-          idxEmail = idx;
-        } else if (idxMax === -1 && /max|макс|мессендж|коммент|примеч/.test(h)) {
-          idxMax = idx;
-        } else if (idxAge === -1 && /возраст|рожд|age|лет/.test(h)) {
-          idxAge = idx;
-        } else if (idxLessons === -1 && /остаток|занят|абонем|уроков/.test(h)) {
-          idxLessons = idx;
-        } else if (idxBalance === -1 && /баланс|долг|сумма|деньг/.test(h)) {
-          idxBalance = idx;
-        }
-      });
-    }
-
-    const startLine = hasHeader ? 1 : 0;
-    for (let i = startLine; i < lines.length; i += 1) {
-      const cols = splitTableLine(lines[i]);
-      if (cols.every((c) => !c)) continue;
-
-      let parentName = '';
-      let childName = '';
-      let phone = '';
-      let email = '';
-      let maxContact = '';
-      let ageVal: string | number = 10;
-      let lessonsVal = 0;
-      let balanceVal = 0;
-
-      if (hasHeader && (idxChild !== -1 || idxParent !== -1 || idxPhone !== -1)) {
-        childName = idxChild !== -1 ? (cols[idxChild] ?? '') : '';
-        parentName = idxParent !== -1 ? (cols[idxParent] ?? '') : '';
-        if (!childName && parentName) childName = parentName;
-        if (!parentName && childName) parentName = childName;
-        phone = idxPhone !== -1 ? (cols[idxPhone] ?? '') : '';
-        email = idxEmail !== -1 ? (cols[idxEmail] ?? '') : '';
-        maxContact = idxMax !== -1 ? (cols[idxMax] ?? '') : '';
-        ageVal = idxAge !== -1 ? (cols[idxAge] ?? '10') : '10';
-        lessonsVal = idxLessons !== -1 ? Number((cols[idxLessons] ?? '0').replace(/[^\d-]/g, '')) : 0;
-        balanceVal =
-          idxBalance !== -1
-            ? Number((cols[idxBalance] ?? '0').replace(',', '.').replace(/[^\d.-]/g, ''))
-            : 0;
-      } else {
-        // Positional fallback: supports both:
-        // 1) Classic 5-col: Родитель ; Телефон ; Имя ребёнка ; Возраст ; Остаток
-        // 2) MoyKlass table row: ФИО ученика ; Телефон ; Почта ; MAX ; Возраст ; Остаток
-        const col2LooksLikeEmail = (cols[2] ?? '').includes('@');
-        if (col2LooksLikeEmail || cols.length >= 6) {
-          childName = cols[0] ?? '';
-          parentName = cols[0] ?? '';
-          phone = cols[1] ?? '';
-          email = cols[2] ?? '';
-          maxContact = cols[3] ?? '';
-          ageVal = cols[4] ?? '10';
-          lessonsVal = Number((cols[5] ?? '0').replace(/[^\d-]/g, ''));
-        } else {
-          parentName = cols[0] ?? '';
-          phone = cols[1] ?? '';
-          childName = cols[2] || cols[0] || '';
-          ageVal = cols[3] ?? '9';
-          lessonsVal = Number((cols[4] ?? '0').replace(/[^\d-]/g, ''));
-        }
-      }
-
-      parentName = parentName.replace(/[\u0000-\u001F\u007F]/g, ' ').trim().slice(0, 120);
-      childName = childName.replace(/[\u0000-\u001F\u007F]/g, ' ').trim().slice(0, 80);
-      phone = phone.replace(/[\u0000-\u001F\u007F]/g, ' ').trim().slice(0, 30);
-      email = email.replace(/[\u0000-\u001F\u007F]/g, ' ').trim().slice(0, 120);
-      maxContact = maxContact.replace(/[\u0000-\u001F\u007F]/g, ' ').trim().slice(0, 120);
-
-      if ((!childName && !parentName) || phone.length < 5) continue;
-      if (!childName) childName = parentName;
-      if (!parentName) parentName = childName;
+    const parsed = parseTableGrid(grid);
+    for (const r of parsed.rows) {
+      const childName = r.child_name || r.parent_name;
+      if (!childName) continue;
+      const fromBirth = parseBirthDateAndAge(r.birth_date);
+      const fromAge = parseBirthDateAndAge(r.age);
+      const birthDate = fromBirth.birthDate || fromAge.birthDate;
+      const childAge = fromBirth.age ?? fromAge.age;
+      const vkContact = normalizeVkContact(r.vk_contact);
+      const vkKey = getVkCanonicalKey(vkContact);
 
       parsedRows.push({
-        parentName,
-        childName,
-        phone,
-        email,
-        maxContact,
-        childAge: parseAgeOrBirthDate(ageVal),
-        lessons: Number.isFinite(lessonsVal) && lessonsVal > 0 ? Math.round(lessonsVal) : 0,
-        balance: Number.isFinite(balanceVal) ? balanceVal : 0,
+        parentName: r.parent_name,
+        childName: childName.slice(0, 80),
+        phone: normalizePhoneRu(r.phone),
+        vkContact,
+        vkKey,
+        email: r.email,
+        maxContact: r.max_contact,
+        birthDate,
+        childAge,
+        lessons: 0,
+        notes: buildImportChildNotes(r.responsible_master ?? '', r.lead_source ?? ''),
       });
     }
   }
@@ -398,37 +335,64 @@ export function importClientsFromCsv(
   if (parsedRows.length === 0) {
     throw new HttpError(
       400,
-      'Не удалось распознать строки таблицы «МойКласс». Проверьте, что указано хотя бы ФИО ученика.'
+      'Не удалось распознать строки таблицы «МойКласс». Проверьте, что указано хотя бы имя ученика.'
     );
   }
 
   return runInTransaction((db) => {
     let importedFamilies = 0;
     let importedChildren = 0;
+    const importedLinks: ImportedStudentLink[] = [];
     const now = new Date();
 
+    // Build an in-transaction lookup map for VK matching across domains (vk.ru vs vk.com)
+    const existingFamiliesWithVk = db
+      .prepare("SELECT id, access_token, vk_contact FROM families WHERE vk_contact != ''")
+      .all() as Array<{ id: number; access_token: string; vk_contact: string }>;
+    const familyByVkKey = new Map<string, { id: number; access_token: string }>();
+    for (const f of existingFamiliesWithVk) {
+      const k = getVkCanonicalKey(f.vk_contact);
+      if (k && !familyByVkKey.has(k)) {
+        familyByVkKey.set(k, { id: f.id, access_token: f.access_token });
+      }
+    }
+
     for (const row of parsedRows) {
-      let family = db
-        .prepare('SELECT id FROM families WHERE parent_name = ? AND phone = ?')
-        .get(row.parentName, row.phone) as { id: number } | undefined;
+      // Link multiple children of the same parent to ONE family account by real phone OR real VK
+      // (NEVER match when both phone and VK are empty!)
+      let family: { id: number; access_token: string } | undefined;
+
+      if (row.phone.length >= 10) {
+        family = db
+          .prepare('SELECT id, access_token FROM families WHERE phone = ? LIMIT 1')
+          .get(row.phone) as { id: number; access_token: string } | undefined;
+      }
+      if (!family && row.vkKey) {
+        family = familyByVkKey.get(row.vkKey);
+      }
 
       if (!family) {
         const token = generateAccessToken();
         const famRes = db
           .prepare(
-            'INSERT INTO families (parent_name, phone, email, max_contact, access_token, money_balance, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)'
+            `INSERT INTO families (parent_name, phone, email, max_contact, vk_contact, access_token, money_balance, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, 0, ?)`
           )
           .run(
             row.parentName,
             row.phone,
             row.email,
             row.maxContact,
+            row.vkContact,
             token,
-            row.balance,
             now.toISOString()
           );
-        family = { id: Number(famRes.lastInsertRowid) };
+        family = { id: Number(famRes.lastInsertRowid), access_token: token };
         importedFamilies += 1;
+
+        if (row.vkKey) {
+          familyByVkKey.set(row.vkKey, family);
+        }
 
         if (row.lessons > 0) {
           const expires = new Date(now.getTime() + 45 * 24 * 60 * 60 * 1000);
@@ -437,25 +401,78 @@ export function importClientsFromCsv(
              VALUES (?, NULL, 'Импорт из МойКласс', ?, ?, ?, ?)`
           ).run(family.id, row.lessons, row.lessons, expires.toISOString(), now.toISOString());
         }
-      } else if (row.email || row.maxContact) {
-        db.prepare(
-          `UPDATE families
-           SET email = CASE WHEN ? != '' THEN ? ELSE email END,
-               max_contact = CASE WHEN ? != '' THEN ? ELSE max_contact END
-           WHERE id = ?`
-        ).run(row.email, row.email, row.maxContact, row.maxContact, family.id);
+      } else {
+        // Fill in any previously empty parent contact fields without overwriting existing real values
+        if (row.parentName || row.phone || row.email || row.maxContact || row.vkContact) {
+          db.prepare(
+            `UPDATE families
+             SET parent_name = CASE WHEN parent_name = '' AND ? != '' THEN ? ELSE parent_name END,
+                 phone = CASE WHEN phone = '' AND ? != '' THEN ? ELSE phone END,
+                 email = CASE WHEN email = '' AND ? != '' THEN ? ELSE email END,
+                 max_contact = CASE WHEN max_contact = '' AND ? != '' THEN ? ELSE max_contact END,
+                 vk_contact = CASE WHEN vk_contact = '' AND ? != '' THEN ? ELSE vk_contact END
+             WHERE id = ?`
+          ).run(
+            row.parentName,
+            row.parentName,
+            row.phone,
+            row.phone,
+            row.email,
+            row.email,
+            row.maxContact,
+            row.maxContact,
+            row.vkContact,
+            row.vkContact,
+            family.id
+          );
+          if (row.vkKey && !familyByVkKey.has(row.vkKey)) {
+            familyByVkKey.set(row.vkKey, family);
+          }
+        }
       }
 
-      db.prepare('INSERT INTO children (family_id, name, age, notes) VALUES (?, ?, ?, ?)').run(
-        family.id,
-        row.childName,
-        row.childAge,
-        'Импортировано из МойКласс'
-      );
-      importedChildren += 1;
+      // Check if this exact child already exists in this family (avoid duplicates on re-import, allow all siblings!)
+      const existingChild = db
+        .prepare(
+          'SELECT id, age, birth_date FROM children WHERE family_id = ? AND LOWER(TRIM(name)) = LOWER(TRIM(?)) LIMIT 1'
+        )
+        .get(family.id, row.childName) as
+        | { id: number; age: number | null; birth_date: string }
+        | undefined;
+
+      if (existingChild) {
+        db.prepare(
+          `UPDATE children
+           SET age = CASE WHEN age IS NULL AND ? IS NOT NULL THEN ? ELSE age END,
+               birth_date = CASE WHEN birth_date = '' AND ? != '' THEN ? ELSE birth_date END,
+               notes = CASE WHEN (notes IS NULL OR notes = '' OR notes = 'Импортировано из МойКласс') AND ? != '' THEN ? ELSE notes END
+           WHERE id = ?`
+        ).run(
+          row.childAge,
+          row.childAge,
+          row.birthDate,
+          row.birthDate,
+          row.notes,
+          row.notes,
+          existingChild.id
+        );
+      } else {
+        db.prepare(
+          'INSERT INTO children (family_id, name, age, birth_date, notes) VALUES (?, ?, ?, ?, ?)'
+        ).run(family.id, row.childName, row.childAge, row.birthDate, row.notes);
+        importedChildren += 1;
+      }
+
+      importedLinks.push({
+        family_id: family.id,
+        child_name: row.childName,
+        parent_name: row.parentName,
+        phone: row.phone,
+        access_token: family.access_token,
+      });
     }
 
-    return { importedFamilies, importedChildren };
+    return { importedFamilies, importedChildren, importedLinks };
   });
 }
 

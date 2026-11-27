@@ -83,6 +83,22 @@ export function formatLongDateRu(dateKeyOrIso: string): string {
   });
 }
 
+export function formatWeekdayDateRu(dateKeyOrIso: string): string {
+  const dateKey =
+    dateKeyOrIso.length === 10 && dateKeyOrIso.includes('-')
+      ? dateKeyOrIso
+      : toSurgutDateKey(dateKeyOrIso);
+  const [y, m, d] = dateKey.split('-').map(Number);
+  if (!y || !m || !d) return dateKeyOrIso;
+  const dt = new Date(Date.UTC(y, m - 1, d, 12, 0, 0));
+  const raw = dt.toLocaleDateString('ru-RU', {
+    weekday: 'long',
+    day: 'numeric',
+    month: 'long',
+  });
+  return raw.charAt(0).toUpperCase() + raw.slice(1);
+}
+
 export function groupWeekendSlots(lessons: PublicLesson[]): ScheduleSlotGroup[] {
   const groupLessons = lessons
     .filter((l) => l.lesson_type === 'group')

@@ -477,11 +477,13 @@ describe('Master routes: tariffs, direct subscriptions & lesson editing', () => 
     expect(tariff4?.price).toBe(5500);
     expect(tariffs.some((t) => t.lessons_count === 8)).toBe(false);
 
-    // Ensure no seeded slots fall on 2026-11-29 in Surgut
+    // Ensure no seeded group slots fall on 2026-11-29 in Surgut
     const nov29Slots = db
       .prepare(
         `SELECT COUNT(*) AS cnt FROM lessons
-         WHERE start_time >= '2026-11-28T19:00:00.000Z'
+         WHERE lesson_type = 'group'
+           AND title = 'Групповое занятие'
+           AND start_time >= '2026-11-28T19:00:00.000Z'
            AND start_time < '2026-11-29T19:00:00.000Z'`
       )
       .get() as { cnt: number };

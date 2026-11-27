@@ -31,6 +31,11 @@ import {
   savePushSubscription,
   sendPushToFamily,
 } from '../services/pushService.ts';
+import {
+  normalizePhoneRu,
+  normalizeVkContact,
+  parseBirthDateAndAge,
+} from '../../utils/moyklassParser.ts';
 
 export const parentRouter = Router();
 
@@ -70,7 +75,7 @@ parentRouter.get('/:token', parentReadLimiter, (req, res, next) => {
     const db = getDb();
 
     const children = db
-      .prepare('SELECT id, family_id, name, age, notes FROM children WHERE family_id = ? ORDER BY id ASC')
+      .prepare('SELECT id, family_id, name, age, birth_date, notes FROM children WHERE family_id = ? ORDER BY id ASC')
       .all(family.id);
 
     const nowIso = new Date().toISOString();
@@ -204,6 +209,7 @@ parentRouter.get('/:token', parentReadLimiter, (req, res, next) => {
         phone: family.phone,
         email: family.email,
         max_contact: family.max_contact,
+        vk_contact: family.vk_contact,
         access_token: family.access_token,
         money_balance: family.money_balance,
       },
@@ -238,10 +244,11 @@ parentRouter.put('/:token/profile', parentActionLimiter, (req, res, next) => {
       .replace(/[\u0000-\u001F\u007F]/g, ' ')
       .trim()
       .slice(0, 120);
-    const phone = String(req.body?.phone ?? '')
+    const phoneRaw = String(req.body?.phone ?? '')
       .replace(/[\u0000-\u001F\u007F]/g, ' ')
       .trim()
       .slice(0, 30);
+    const phone = phoneRaw ? normalizePhoneRu(phoneRaw) || phoneRaw : '';
     const email = String(req.body?.email ?? '')
       .replace(/[\u0000-\u001F\u007F]/g, ' ')
       .trim()
@@ -250,36 +257,60 @@ parentRouter.put('/:token/profile', parentActionLimiter, (req, res, next) => {
       .replace(/[\u0000-\u001F\u007F]/g, ' ')
       .trim()
       .slice(0, 120);
+    const vkContact = normalizeVkContact(req.body?.vk_contact);
 
     const rawChildren = Array.isArray(req.body?.children) ? req.body.children : null;
     const singleChildName = String(req.body?.child_name ?? parentName)
       .replace(/[\u0000-\u001F\u007F]/g, ' ')
       .trim()
       .slice(0, 80);
-    const singleAge = Number(req.body?.age ?? 10);
+    const singleFromBirth = parseBirthDateAndAge(req.body?.birth_date);
+    const singleAgeRaw = req.body?.age;
+    const singleAge =
+      singleFromBirth.age !== null
+        ? singleFromBirth.age
+        : singleAgeRaw === '' || singleAgeRaw === null || singleAgeRaw === undefined
+          ? null
+          : Number(singleAgeRaw);
     const singleChildId = req.body?.child_id ? Number(req.body.child_id) : null;
 
-    if (!parentName) {
-      throw new HttpError(400, 'Укажите имя и фамилию родителя');
+    if (!parentName && !rawChildren?.length && !singleChildName) {
+      throw new HttpError(400, 'Укажите имя и фамилию родителя или ребёнка');
     }
-    if (!phone || phone.length < 5) {
+    if (phone && phone.replace(/\D/g, '').length < 5) {
       throw new HttpError(400, 'Укажите корректный номер телефона');
     }
 
-    const parsedChildren: Array<{ id: number | null; name: string; age: number }> = [];
+    const parsedChildren: Array<{
+      id: number | null;
+      name: string;
+      age: number | null;
+      birthDate: string;
+    }> = [];
     if (rawChildren) {
       for (const entry of rawChildren.slice(0, 10)) {
         if (!entry || typeof entry !== 'object') continue;
-        const eObj = entry as { id?: unknown; name?: unknown; age?: unknown };
+        const eObj = entry as {
+          id?: unknown;
+          name?: unknown;
+          age?: unknown;
+          birth_date?: unknown;
+        };
         const name = String(eObj.name ?? '')
           .replace(/[\u0000-\u001F\u007F]/g, ' ')
           .trim()
           .slice(0, 80);
-        const age = Number(eObj.age ?? 10);
+        const fromBirth = parseBirthDateAndAge(eObj.birth_date);
+        const age =
+          fromBirth.age !== null
+            ? fromBirth.age
+            : eObj.age === '' || eObj.age === null || eObj.age === undefined
+              ? null
+              : Number(eObj.age);
         if (!name) {
           throw new HttpError(400, 'Укажите имя и фамилию каждого ребёнка');
         }
-        if (!Number.isInteger(age) || age < 3 || age > 99) {
+        if (age !== null && (!Number.isInteger(age) || age < 3 || age > 99)) {
           throw new HttpError(400, 'Укажите корректный возраст ученика (от 3 до 99 лет)');
         }
         const idNum = eObj.id ? Number(eObj.id) : null;
@@ -287,19 +318,21 @@ parentRouter.put('/:token/profile', parentActionLimiter, (req, res, next) => {
           id: idNum && Number.isInteger(idNum) && idNum > 0 ? idNum : null,
           name,
           age,
+          birthDate: fromBirth.birthDate,
         });
       }
       if (parsedChildren.length === 0) {
         throw new HttpError(400, 'Добавьте хотя бы одного ученика');
       }
     } else {
-      if (!Number.isInteger(singleAge) || singleAge < 3 || singleAge > 99) {
+      if (singleAge !== null && (!Number.isInteger(singleAge) || singleAge < 3 || singleAge > 99)) {
         throw new HttpError(400, 'Укажите корректный возраст ученика (от 3 до 99 лет)');
       }
       parsedChildren.push({
         id: singleChildId,
         name: singleChildName || parentName,
         age: singleAge,
+        birthDate: singleFromBirth.birthDate,
       });
     }
 
@@ -307,10 +340,10 @@ parentRouter.put('/:token/profile', parentActionLimiter, (req, res, next) => {
     const nowIso = new Date().toISOString();
     db.prepare(
       `UPDATE families
-       SET parent_name = ?, phone = ?, email = ?, max_contact = ?,
+       SET parent_name = ?, phone = ?, email = ?, max_contact = ?, vk_contact = ?,
            consented_at = COALESCE(consented_at, ?)
        WHERE id = ?`
-    ).run(parentName, phone, email, maxContact, nowIso, family.id);
+    ).run(parentName, phone, email, maxContact, vkContact, nowIso, family.id);
 
     const existingChildren = db
       .prepare('SELECT id FROM children WHERE family_id = ? ORDER BY id ASC')
@@ -320,19 +353,13 @@ parentRouter.put('/:token/profile', parentActionLimiter, (req, res, next) => {
     if (rawChildren) {
       for (const child of parsedChildren) {
         if (child.id && existingIds.has(child.id)) {
-          db.prepare('UPDATE children SET name = ?, age = ? WHERE id = ? AND family_id = ?').run(
-            child.name,
-            child.age,
-            child.id,
-            family.id
-          );
+          db.prepare(
+            'UPDATE children SET name = ?, age = ?, birth_date = ? WHERE id = ? AND family_id = ?'
+          ).run(child.name, child.age, child.birthDate, child.id, family.id);
         } else {
-          db.prepare('INSERT INTO children (family_id, name, age, notes) VALUES (?, ?, ?, ?)').run(
-            family.id,
-            child.name,
-            child.age,
-            null
-          );
+          db.prepare(
+            'INSERT INTO children (family_id, name, age, birth_date, notes) VALUES (?, ?, ?, ?, ?)'
+          ).run(family.id, child.name, child.age, child.birthDate, null);
         }
       }
     } else {
@@ -342,17 +369,23 @@ parentRouter.put('/:token/profile', parentActionLimiter, (req, res, next) => {
           : existingChildren[0]?.id ?? null;
 
       if (targetChildId) {
-        db.prepare('UPDATE children SET name = ?, age = ? WHERE id = ? AND family_id = ?').run(
+        db.prepare(
+          'UPDATE children SET name = ?, age = ?, birth_date = ? WHERE id = ? AND family_id = ?'
+        ).run(
           parsedChildren[0].name,
           parsedChildren[0].age,
+          parsedChildren[0].birthDate,
           targetChildId,
           family.id
         );
       } else {
-        db.prepare('INSERT INTO children (family_id, name, age, notes) VALUES (?, ?, ?, ?)').run(
+        db.prepare(
+          'INSERT INTO children (family_id, name, age, birth_date, notes) VALUES (?, ?, ?, ?, ?)'
+        ).run(
           family.id,
           parsedChildren[0].name,
           parsedChildren[0].age,
+          parsedChildren[0].birthDate,
           null
         );
       }
@@ -531,9 +564,11 @@ parentRouter.post('/:token/reviews', parentReviewLimiter, (req, res, next) => {
     if (!childInfo) {
       const children = db
         .prepare('SELECT name, age FROM children WHERE family_id = ? ORDER BY id ASC')
-        .all(family.id) as Array<{ name: string; age: number }>;
+        .all(family.id) as Array<{ name: string; age: number | null }>;
       if (children.length > 0) {
-        childInfo = children.map((c) => `${c.name} (${c.age} лет)`).join(', ');
+        childInfo = children
+          .map((c) => (c.age !== null ? `${c.name} (${c.age} лет)` : c.name))
+          .join(', ');
       }
     }
 

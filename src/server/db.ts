@@ -23,12 +23,25 @@ export function getDb(): DatabaseSync {
   db.exec('PRAGMA foreign_keys = ON;');
   db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
   db.exec('PRAGMA journal_mode = DELETE;');
-  db.exec('PRAGMA synchronous = NORMAL;');
+  db.exec('PRAGMA synchronous = FULL;');
   db.exec('PRAGMA busy_timeout = 5000;');
 
   initializeSchema(db);
   dbInstance = db;
   return db;
+}
+
+export function closeDb(): void {
+  if (!dbInstance) {
+    return;
+  }
+  try {
+    dbInstance.close();
+  } catch (err) {
+    console.warn('[DB] Ошибка при закрытии SQLite:', err);
+  } finally {
+    dbInstance = null;
+  }
 }
 
 function initializeSchema(db: DatabaseSync): void {
@@ -39,6 +52,7 @@ function initializeSchema(db: DatabaseSync): void {
       phone TEXT NOT NULL,
       email TEXT NOT NULL DEFAULT '',
       max_contact TEXT NOT NULL DEFAULT '',
+      vk_contact TEXT NOT NULL DEFAULT '',
       access_token TEXT NOT NULL UNIQUE,
       money_balance REAL NOT NULL DEFAULT 0.0,
       consented_at TEXT,
@@ -51,7 +65,8 @@ function initializeSchema(db: DatabaseSync): void {
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       family_id INTEGER NOT NULL REFERENCES families(id) ON DELETE CASCADE,
       name TEXT NOT NULL,
-      age INTEGER NOT NULL CHECK(age >= 3 AND age <= 99),
+      age INTEGER CHECK(age IS NULL OR (age >= 3 AND age <= 99)),
+      birth_date TEXT NOT NULL DEFAULT '',
       notes TEXT
     );
 
@@ -222,6 +237,25 @@ function initializeSchema(db: DatabaseSync): void {
       public_key TEXT NOT NULL,
       private_key TEXT NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS pending_checkouts (
+      id TEXT PRIMARY KEY,
+      lesson_id INTEGER NOT NULL REFERENCES lessons(id) ON DELETE CASCADE,
+      tariff_id INTEGER NOT NULL REFERENCES tariffs(id) ON DELETE CASCADE,
+      parent_name TEXT NOT NULL,
+      phone TEXT NOT NULL,
+      email TEXT NOT NULL DEFAULT '',
+      max_contact TEXT NOT NULL DEFAULT '',
+      children_json TEXT NOT NULL,
+      amount REAL NOT NULL,
+      payment_mode TEXT NOT NULL CHECK(payment_mode IN ('yookassa', 'transfer')),
+      external_payment_id TEXT,
+      confirmation_url TEXT,
+      status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'succeeded', 'canceled')),
+      family_token TEXT,
+      created_at TEXT NOT NULL,
+      completed_at TEXT
+    );
   `);
 
   const paymentCols = db.prepare('PRAGMA table_info(payments)').all() as Array<{ name: string }>;
@@ -258,6 +292,9 @@ function initializeSchema(db: DatabaseSync): void {
   if (!familyCols.some((c) => c.name === 'max_contact')) {
     db.exec("ALTER TABLE families ADD COLUMN max_contact TEXT NOT NULL DEFAULT '';");
   }
+  if (!familyCols.some((c) => c.name === 'vk_contact')) {
+    db.exec("ALTER TABLE families ADD COLUMN vk_contact TEXT NOT NULL DEFAULT '';");
+  }
   if (!familyCols.some((c) => c.name === 'consented_at')) {
     db.exec('ALTER TABLE families ADD COLUMN consented_at TEXT;');
   }
@@ -265,7 +302,17 @@ function initializeSchema(db: DatabaseSync): void {
   const childrenTableSql = db
     .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'children'")
     .get() as { sql: string } | undefined;
-  if (childrenTableSql && childrenTableSql.sql.includes('age <= 18')) {
+  const childrenCols = db.prepare('PRAGMA table_info(children)').all() as Array<{
+    name: string;
+    notnull: number;
+  }>;
+  const ageColInfo = childrenCols.find((c) => c.name === 'age');
+  const hasBirthDateCol = childrenCols.some((c) => c.name === 'birth_date');
+  if (
+    childrenTableSql &&
+    (childrenTableSql.sql.includes('age <= 18') || ageColInfo?.notnull === 1 || !hasBirthDateCol)
+  ) {
+    const birthDateSelect = hasBirthDateCol ? "COALESCE(birth_date, '')" : "''";
     db.exec('PRAGMA foreign_keys = OFF;');
     db.exec(`
       BEGIN IMMEDIATE;
@@ -273,11 +320,12 @@ function initializeSchema(db: DatabaseSync): void {
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         family_id INTEGER NOT NULL REFERENCES families(id) ON DELETE CASCADE,
         name TEXT NOT NULL,
-        age INTEGER NOT NULL CHECK(age >= 3 AND age <= 99),
+        age INTEGER CHECK(age IS NULL OR (age >= 3 AND age <= 99)),
+        birth_date TEXT NOT NULL DEFAULT '',
         notes TEXT
       );
-      INSERT INTO children_new (id, family_id, name, age, notes)
-      SELECT id, family_id, name, age, notes FROM children;
+      INSERT INTO children_new (id, family_id, name, age, birth_date, notes)
+      SELECT id, family_id, name, age, ${birthDateSelect}, notes FROM children;
       DROP TABLE children;
       ALTER TABLE children_new RENAME TO children;
       CREATE INDEX IF NOT EXISTS idx_children_family_id ON children(family_id);

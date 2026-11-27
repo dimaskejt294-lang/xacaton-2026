@@ -7,9 +7,11 @@ import {
   Pencil,
   Plus,
   Search,
+  Sparkles,
   UserCheck,
   UserPlus,
   Users,
+  X,
 } from 'lucide-react';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import type { BookingStatus, LessonType, MasterFamily, MasterLesson } from '../types.ts';
@@ -30,6 +32,7 @@ import {
 interface ScheduleCalendarViewProps {
   lessons: MasterLesson[];
   families: MasterFamily[];
+  paidFamilyIds?: Set<number>;
   onMarkStatus: (bookingId: number, status: BookingStatus, reason?: string) => Promise<void>;
   onEnrollChild: (lessonId: number, childId: number) => Promise<void>;
   onConvertWaitlist: (waitlistId: number) => Promise<void>;
@@ -38,6 +41,10 @@ interface ScheduleCalendarViewProps {
   onCancelDate?: (dateKey: string) => Promise<void>;
   onCreateLessonOnDate: (dateKey: string) => void;
   onSelectStudent?: (familyId: number, childId?: number) => void;
+}
+
+function normalizeSearch(str: string): string {
+  return str.toLowerCase().replace(/ё/g, 'е').trim();
 }
 
 type CalendarMode = 'month' | 'week';
@@ -120,6 +127,7 @@ function pluralizeEvents(count: number): string {
 export const ScheduleCalendarView: React.FC<ScheduleCalendarViewProps> = ({
   lessons,
   families,
+  paidFamilyIds,
   onMarkStatus,
   onEnrollChild,
   onConvertWaitlist,
@@ -143,7 +151,10 @@ export const ScheduleCalendarView: React.FC<ScheduleCalendarViewProps> = ({
 
   const [selectedLessonId, setSelectedLessonId] = useState<number | null>(null);
   const [rosterSubTab, setRosterSubTab] = useState<RosterSubTab>('enrolled');
+  const [enrolledSearch, setEnrolledSearch] = useState('');
   const [unenrolledSearch, setUnenrolledSearch] = useState('');
+  const [unenrolledOnlyActive, setUnenrolledOnlyActive] = useState(false);
+  const [unenrolledLimit, setUnenrolledLimit] = useState(50);
   const [busyBookingId, setBusyBookingId] = useState<number | null>(null);
   const [enrollingChildId, setEnrollingChildId] = useState<number | null>(null);
   const [confirmCancelId, setConfirmCancelId] = useState<number | null>(null);
@@ -295,38 +306,81 @@ export const ScheduleCalendarView: React.FC<ScheduleCalendarViewProps> = ({
 
   useEffect(() => {
     setConfirmCancelId(null);
+    setEnrolledSearch('');
     setUnenrolledSearch('');
+    setUnenrolledLimit(50);
   }, [selectedLessonId]);
 
   useEffect(() => {
     setConfirmCancelDate(false);
   }, [selectedDateKey]);
 
+  const recentChildIds = useMemo(() => {
+    const set = new Set<number>();
+    const threeMonthsAgoMs = Date.now() - 90 * 24 * 60 * 60 * 1000;
+    for (const l of lessons) {
+      const ms = Date.parse(l.start_time);
+      if (Number.isFinite(ms) && ms >= threeMonthsAgoMs) {
+        for (const b of l.bookings) {
+          if (b.status === 'attended' || b.status === 'booked') {
+            set.add(b.child_id);
+          }
+        }
+      }
+    }
+    return set;
+  }, [lessons]);
+
   const allChildren = useMemo(() => {
     const items: Array<{
       id: number;
       familyId: number;
       name: string;
-      age: number;
+      age: number | null;
+      notes: string | null;
       parentName: string;
       phone: string;
+      vkContact: string;
+      email: string;
       remainingLessons: number;
+      isActive: boolean;
+      activeReason?: string;
     }> = [];
     for (const fam of families) {
+      const hasPaid = Boolean(paidFamilyIds?.has(fam.id));
+      const hasLessons = fam.remaining_lessons > 0;
       for (const child of fam.children) {
+        const attendedRecently = recentChildIds.has(child.id);
+        const isActive = attendedRecently || hasPaid || hasLessons;
+        let activeReason: string | undefined;
+        if (hasLessons) {
+          activeReason = `Ост. ${pluralizeLessons(fam.remaining_lessons)}`;
+        } else if (attendedRecently) {
+          activeReason = 'Был(а) за 3 мес.';
+        } else if (hasPaid) {
+          activeReason = 'Оплачивал(а)';
+        }
         items.push({
           id: child.id,
           familyId: fam.id,
           name: child.name,
           age: child.age,
+          notes: child.notes,
           parentName: fam.parent_name,
           phone: fam.phone,
+          vkContact: fam.vk_contact ?? '',
+          email: fam.email ?? '',
           remainingLessons: fam.remaining_lessons,
+          isActive,
+          activeReason,
         });
       }
     }
-    return items.sort((a, b) => a.name.localeCompare(b.name, 'ru'));
-  }, [families]);
+    return items.sort((a, b) => {
+      if (a.isActive !== b.isActive) return a.isActive ? -1 : 1;
+      return a.name.localeCompare(b.name, 'ru', { sensitivity: 'base' });
+    });
+  }, [families, paidFamilyIds, recentChildIds]);
 
   const unenrolledChildren = useMemo(() => {
     if (!selectedLesson) return [];
@@ -339,20 +393,46 @@ export const ScheduleCalendarView: React.FC<ScheduleCalendarViewProps> = ({
   }, [allChildren, selectedLesson]);
 
   const filteredUnenrolledChildren = useMemo(() => {
-    const q = unenrolledSearch.trim().toLowerCase();
-    if (!q) return unenrolledChildren;
-    return unenrolledChildren.filter(
-      (c) =>
-        c.name.toLowerCase().includes(q) ||
-        c.parentName.toLowerCase().includes(q) ||
-        c.phone.toLowerCase().includes(q)
-    );
-  }, [unenrolledChildren, unenrolledSearch]);
+    const tokens = normalizeSearch(unenrolledSearch).split(/\s+/).filter(Boolean);
+    return unenrolledChildren.filter((c) => {
+      if (unenrolledOnlyActive && !c.isActive) return false;
+      if (tokens.length === 0) return true;
+      const phoneDigits = (c.phone || '').replace(/\D/g, '');
+      const haystack = normalizeSearch(
+        [c.name, c.parentName, c.phone, phoneDigits, c.vkContact, c.email, c.notes ?? ''].join(' ')
+      );
+      return tokens.every((tok) => {
+        if (haystack.includes(tok)) return true;
+        const digits = tok.replace(/\D/g, '');
+        if (digits.length >= 3 && phoneDigits.includes(digits)) return true;
+        return false;
+      });
+    });
+  }, [unenrolledChildren, unenrolledSearch, unenrolledOnlyActive]);
 
   const activeBookings = useMemo(() => {
     if (!selectedLesson) return [];
     return selectedLesson.bookings.filter((b) => b.status !== 'canceled');
   }, [selectedLesson]);
+
+  const filteredActiveBookings = useMemo(() => {
+    const tokens = normalizeSearch(enrolledSearch).split(/\s+/).filter(Boolean);
+    if (tokens.length === 0) return activeBookings;
+    return activeBookings.filter((b) => {
+      const phoneDigits = (b.phone || '').replace(/\D/g, '');
+      const haystack = normalizeSearch(
+        [b.child_name, b.parent_name, b.phone, phoneDigits, b.email ?? '', b.max_contact ?? ''].join(
+          ' '
+        )
+      );
+      return tokens.every((tok) => {
+        if (haystack.includes(tok)) return true;
+        const digits = tok.replace(/\D/g, '');
+        if (digits.length >= 3 && phoneDigits.includes(digits)) return true;
+        return false;
+      });
+    });
+  }, [activeBookings, enrolledSearch]);
 
   const canceledBookings = useMemo(() => {
     if (!selectedLesson) return [];
@@ -1075,7 +1155,37 @@ export const ScheduleCalendarView: React.FC<ScheduleCalendarViewProps> = ({
                     </div>
                   ) : (
                     <div className="space-y-2">
-                      {activeBookings.map((b) => {
+                      {activeBookings.length >= 4 && (
+                        <div className="relative">
+                          <Search
+                            className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-[#9CA3AF]"
+                            strokeWidth={1.75}
+                          />
+                          <input
+                            type="text"
+                            value={enrolledSearch}
+                            onChange={(e) => setEnrolledSearch(e.target.value)}
+                            placeholder="Поиск среди записанных (фамилия, имя, родитель, телефон)..."
+                            className="min-h-[38px] w-full rounded-xl border border-[#E5E7EB] bg-[#F9FAFB] pr-8 pl-9 text-xs text-[#111827] focus:border-[#C86D2D] focus:bg-white focus:outline-none"
+                          />
+                          {enrolledSearch && (
+                            <button
+                              type="button"
+                              onClick={() => setEnrolledSearch('')}
+                              aria-label="Очистить поиск"
+                              className="absolute top-1/2 right-2 inline-flex h-6 w-6 -translate-y-1/2 cursor-pointer items-center justify-center rounded text-[#6B7280] hover:bg-[#E5E7EB]"
+                            >
+                              <X className="h-3.5 w-3.5" strokeWidth={1.75} />
+                            </button>
+                          )}
+                        </div>
+                      )}
+                      {filteredActiveBookings.length === 0 ? (
+                        <div className="rounded-xl border border-dashed border-[#E5E7EB] bg-[#F9FAFB] p-4 text-center text-xs text-[#6B7280]">
+                          Среди записанных по запросу «{enrolledSearch}» никого не найдено.
+                        </div>
+                      ) : null}
+                      {filteredActiveBookings.map((b) => {
                         const isAttended = b.status === 'attended';
                         const isBusy = busyBookingId === b.id;
                         return (
@@ -1218,18 +1328,51 @@ export const ScheduleCalendarView: React.FC<ScheduleCalendarViewProps> = ({
                     </div>
                   )}
 
-                  <div className="relative">
-                    <Search
-                      className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-[#9CA3AF]"
-                      strokeWidth={1.75}
-                    />
-                    <input
-                      type="text"
-                      value={unenrolledSearch}
-                      onChange={(e) => setUnenrolledSearch(e.target.value)}
-                      placeholder="Поиск по имени ребёнка, родителя или телефону..."
-                      className="min-h-[40px] w-full rounded-xl border border-[#E5E7EB] bg-[#F9FAFB] pr-3 pl-9 text-xs text-[#111827] focus:border-[#C86D2D] focus:bg-white focus:outline-none"
-                    />
+                  <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+                    <div className="relative flex-1">
+                      <Search
+                        className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-[#9CA3AF]"
+                        strokeWidth={1.75}
+                      />
+                      <input
+                        type="text"
+                        value={unenrolledSearch}
+                        onChange={(e) => {
+                          setUnenrolledSearch(e.target.value);
+                          setUnenrolledLimit(50);
+                        }}
+                        placeholder="Поиск по фамилии, имени ребёнка, родителю, телефону или ВК..."
+                        className="min-h-[40px] w-full rounded-xl border border-[#E5E7EB] bg-[#F9FAFB] pr-8 pl-9 text-xs text-[#111827] focus:border-[#C86D2D] focus:bg-white focus:outline-none"
+                      />
+                      {unenrolledSearch && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setUnenrolledSearch('');
+                            setUnenrolledLimit(50);
+                          }}
+                          aria-label="Очистить поиск"
+                          className="absolute top-1/2 right-2 inline-flex h-6 w-6 -translate-y-1/2 cursor-pointer items-center justify-center rounded text-[#6B7280] hover:bg-[#E5E7EB]"
+                        >
+                          <X className="h-3.5 w-3.5" strokeWidth={1.75} />
+                        </button>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setUnenrolledOnlyActive((prev) => !prev);
+                        setUnenrolledLimit(50);
+                      }}
+                      className={`inline-flex min-h-[40px] shrink-0 cursor-pointer items-center gap-1.5 rounded-xl border px-3 text-xs font-medium transition-colors ${
+                        unenrolledOnlyActive
+                          ? 'border-[#065F46] bg-[#ECFDF5] text-[#065F46]'
+                          : 'border-[#E5E7EB] bg-white text-[#6B7280] hover:bg-[#F9FAFB] hover:text-[#111827]'
+                      }`}
+                    >
+                      <Sparkles className="h-3.5 w-3.5" strokeWidth={1.75} />
+                      Активные ({unenrolledChildren.filter((c) => c.isActive).length})
+                    </button>
                   </div>
 
                   {filteredUnenrolledChildren.length === 0 ? (
@@ -1239,8 +1382,8 @@ export const ScheduleCalendarView: React.FC<ScheduleCalendarViewProps> = ({
                         : 'По запросу никого не найдено.'}
                     </div>
                   ) : (
-                    <div className="max-h-[300px] space-y-1.5 overflow-y-auto pr-1">
-                      {filteredUnenrolledChildren.map((c) => {
+                    <div className="max-h-[340px] space-y-1.5 overflow-y-auto pr-1">
+                      {filteredUnenrolledChildren.slice(0, unenrolledLimit).map((c) => {
                         const isEnrollingThis = enrollingChildId === c.id;
                         const canEnroll = selectedLesson.is_canceled === 0;
                         return (
@@ -1249,19 +1392,29 @@ export const ScheduleCalendarView: React.FC<ScheduleCalendarViewProps> = ({
                             className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#E5E7EB] bg-[#F9FAFB] px-3 py-2.5"
                           >
                             <div className="min-w-0">
-                              <button
-                                type="button"
-                                onClick={() => onSelectStudent?.(c.familyId, c.id)}
-                                title="Открыть карточку ученика"
-                                className="cursor-pointer text-left text-sm font-semibold text-[#111827] hover:text-[#C86D2D] hover:underline"
-                              >
-                                {c.name}{' '}
-                                <span className="text-xs font-normal text-[#6B7280]">
-                                  ({pluralizeYears(c.age)})
-                                </span>
-                              </button>
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => onSelectStudent?.(c.familyId, c.id)}
+                                  title="Открыть карточку ученика"
+                                  className="cursor-pointer text-left text-sm font-semibold text-[#111827] hover:text-[#C86D2D] hover:underline"
+                                >
+                                  {c.name}{' '}
+                                  {c.age !== null && (
+                                    <span className="text-xs font-normal text-[#6B7280]">
+                                      ({pluralizeYears(c.age)})
+                                    </span>
+                                  )}
+                                </button>
+                                {c.isActive && c.activeReason && (
+                                  <span className="rounded bg-[#ECFDF5] px-1.5 py-0.5 text-[10px] font-medium text-[#065F46]">
+                                    {c.activeReason}
+                                  </span>
+                                )}
+                              </div>
                               <div className="text-xs text-[#6B7280] tabular-nums">
-                                {c.parentName} · {c.phone} · Остаток:{' '}
+                                {c.parentName || 'Родитель не указан'}
+                                {c.phone ? ` · ${c.phone}` : ''} · Остаток:{' '}
                                 <strong
                                   className={
                                     c.remainingLessons === 0 ? 'text-[#92400E]' : 'text-[#065F46]'
@@ -1299,6 +1452,18 @@ export const ScheduleCalendarView: React.FC<ScheduleCalendarViewProps> = ({
                           </div>
                         );
                       })}
+                      {filteredUnenrolledChildren.length > unenrolledLimit && (
+                        <div className="pt-1 text-center">
+                          <button
+                            type="button"
+                            onClick={() => setUnenrolledLimit((prev) => prev + 50)}
+                            className="inline-flex min-h-[36px] cursor-pointer items-center rounded-xl border border-[#E5E7EB] bg-white px-3.5 text-xs font-semibold text-[#111827] hover:bg-[#F9FAFB]"
+                          >
+                            Показать ещё 50 (показано {unenrolledLimit} из{' '}
+                            {filteredUnenrolledChildren.length})
+                          </button>
+                        </div>
+                      )}
                     </div>
                   )}
                 </div>

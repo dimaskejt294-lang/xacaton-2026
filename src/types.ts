@@ -45,7 +45,8 @@ export interface ChildProfile {
   id: number;
   family_id: number;
   name: string;
-  age: number;
+  age: number | null;
+  birth_date?: string;
   notes: string | null;
 }
 
@@ -146,6 +147,7 @@ export interface ParentDashboardData {
     phone: string;
     email?: string;
     max_contact?: string;
+    vk_contact?: string;
     access_token?: string;
     money_balance: number;
   };
@@ -176,12 +178,13 @@ export interface MasterLessonBooking {
   is_makeup: number;
   updated_at: string;
   child_name: string;
-  child_age: number;
+  child_age: number | null;
   family_id: number;
   parent_name: string;
   phone: string;
   email?: string;
   max_contact?: string;
+  vk_contact?: string;
   access_token?: string;
 }
 
@@ -190,7 +193,7 @@ export interface MasterWaitlistItem {
   lesson_id: number;
   family_id?: number;
   child_id: number;
-  child_age?: number;
+  child_age?: number | null;
   status: string;
   created_at: string;
   child_name: string;
@@ -198,6 +201,7 @@ export interface MasterWaitlistItem {
   phone: string;
   email?: string;
   max_contact?: string;
+  vk_contact?: string;
   access_token?: string;
 }
 
@@ -212,6 +216,7 @@ export interface MasterFamily {
   phone: string;
   email?: string;
   max_contact?: string;
+  vk_contact?: string;
   access_token: string;
   money_balance: number;
   created_at: string;

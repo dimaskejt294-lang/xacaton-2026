@@ -108,6 +108,7 @@ export default function App() {
           activeView={route.view}
           onNavigate={navigate}
           savedFamilyToken={savedFamilyToken}
+          onTokenValid={handleTokenValid}
           theme={theme}
           onToggleTheme={handleToggleTheme}
         />
