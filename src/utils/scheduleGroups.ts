@@ -99,9 +99,16 @@ export function formatWeekdayDateRu(dateKeyOrIso: string): string {
   return raw.charAt(0).toUpperCase() + raw.slice(1);
 }
 
-export function groupWeekendSlots(lessons: PublicLesson[]): ScheduleSlotGroup[] {
+export function groupWeekendSlots(
+  lessons: PublicLesson[],
+  nowMs: number = Date.now()
+): ScheduleSlotGroup[] {
   const groupLessons = lessons
-    .filter((l) => l.lesson_type === 'group')
+    .filter((l) => {
+      if (l.lesson_type !== 'group') return false;
+      const startMs = Date.parse(l.start_time);
+      return Number.isFinite(startMs) && startMs > nowMs;
+    })
     .slice()
     .sort((a, b) => new Date(a.start_time).getTime() - new Date(b.start_time).getTime());
 

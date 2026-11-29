@@ -40,17 +40,18 @@ function toCsv(headers: string[], rows: unknown[][]): string {
 
 export function exportClientsCsv(): string {
   const db = getDb();
+  const nowIso = new Date().toISOString();
   const rows = db
     .prepare(
       `SELECT f.id, f.parent_name, f.phone, f.money_balance, f.created_at,
               COALESCE(GROUP_CONCAT(CASE WHEN c.age IS NOT NULL THEN c.name || ' (' || c.age || ' л.)' ELSE c.name END, ', '), '') AS children_list,
-              COALESCE((SELECT SUM(s.remaining_lessons) FROM subscriptions s WHERE s.family_id = f.id AND s.remaining_lessons > 0 AND s.expires_at > datetime('now')), 0) AS remaining_lessons
+              COALESCE((SELECT SUM(s.remaining_lessons) FROM subscriptions s WHERE s.family_id = f.id AND s.remaining_lessons > 0 AND s.expires_at > ?), 0) AS remaining_lessons
        FROM families f
        LEFT JOIN children c ON c.family_id = f.id
        GROUP BY f.id
        ORDER BY f.id ASC`
     )
-    .all() as Array<{
+    .all(nowIso) as Array<{
     id: number;
     parent_name: string;
     phone: string;

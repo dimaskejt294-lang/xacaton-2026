@@ -12,6 +12,7 @@ import {
   CreditCard,
   ExternalLink,
   Hammer,
+  LogOut,
   MapPin,
   MessageSquare,
   Phone,
@@ -39,9 +40,11 @@ import type {
   WorkshopSettings,
 } from '../types.ts';
 import {
+  ensureRuPhonePrefix,
   formatDateRu,
   formatDateTimeRu,
   formatMoney,
+  formatRuPhoneInput,
   formatSurgutTime,
   lessonTypeLabel,
   pluralizeLessons,
@@ -62,6 +65,7 @@ interface PublicSchedulePageProps {
   savedFamilyToken: string | null;
   onTokenValid?: (token: string) => void;
   onTokenInvalid?: () => void;
+  onLogout?: () => void;
 }
 
 interface PublicScheduleResponse {
@@ -112,6 +116,7 @@ export const PublicSchedulePage: React.FC<PublicSchedulePageProps> = ({
   savedFamilyToken,
   onTokenValid,
   onTokenInvalid,
+  onLogout,
 }) => {
   const [data, setData] = useState<PublicScheduleResponse | null>(null);
   const [loading, setLoading] = useState(true);
@@ -121,6 +126,7 @@ export const PublicSchedulePage: React.FC<PublicSchedulePageProps> = ({
   const [previewLegalDoc, setPreviewLegalDoc] = useState<LegalDocumentItem | null>(null);
 
   // Authenticated family state (when returning parent already has saved token)
+  const [familyParentName, setFamilyParentName] = useState<string | null>(null);
   const [familyChildren, setFamilyChildren] = useState<ChildProfile[]>([]);
   const [familyBookings, setFamilyBookings] = useState<ParentBooking[]>([]);
   const [familyWaitlist, setFamilyWaitlist] = useState<WaitlistEntry[]>([]);
@@ -183,6 +189,7 @@ export const PublicSchedulePage: React.FC<PublicSchedulePageProps> = ({
       const res = await fetch(`/api/lk/${encodeURIComponent(token)}`);
       if (res.status === 404) {
         onTokenInvalid?.();
+        setFamilyParentName(null);
         setFamilyChildren([]);
         setFamilyBookings([]);
         setFamilyWaitlist([]);
@@ -192,11 +199,13 @@ export const PublicSchedulePage: React.FC<PublicSchedulePageProps> = ({
         return null;
       }
       const json = (await res.json()) as {
+        family?: { parent_name?: string | null };
         children?: ChildProfile[];
         bookings?: ParentBooking[];
         waitlist?: WaitlistEntry[];
       };
       const loadedChildren = json.children ?? [];
+      setFamilyParentName(json.family?.parent_name?.trim() || null);
       setFamilyChildren(loadedChildren);
       setFamilyBookings(json.bookings ?? []);
       setFamilyWaitlist(json.waitlist ?? []);
@@ -215,9 +224,12 @@ export const PublicSchedulePage: React.FC<PublicSchedulePageProps> = ({
     if (savedFamilyToken) {
       void loadFamilySummary(savedFamilyToken);
     } else {
+      setFamilyParentName(null);
       setFamilyChildren([]);
       setFamilyBookings([]);
       setFamilyWaitlist([]);
+      setPickingChildLessonId(null);
+      setBookingMessages({});
     }
   }, [savedFamilyToken]);
 
@@ -230,13 +242,23 @@ export const PublicSchedulePage: React.FC<PublicSchedulePageProps> = ({
     }
   }, [data?.tariffs, selectedTariffId]);
 
-  // Public schedule shows ONLY groups and masterclasses (individual & birthdays are by personal inquiry)
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+  useEffect(() => {
+    const id = window.setInterval(() => setNowMs(Date.now()), 60_000);
+    return () => window.clearInterval(id);
+  }, []);
+
+  // Public schedule shows ONLY upcoming (future) groups and masterclasses
   const publicLessons = useMemo(
     () =>
-      (data?.lessons ?? []).filter(
-        (lesson) => lesson.lesson_type === 'group' || lesson.lesson_type === 'masterclass'
-      ),
-    [data?.lessons]
+      (data?.lessons ?? []).filter((lesson) => {
+        if (lesson.lesson_type !== 'group' && lesson.lesson_type !== 'masterclass') {
+          return false;
+        }
+        const startMs = Date.parse(lesson.start_time);
+        return Number.isFinite(startMs) && startMs > nowMs;
+      }),
+    [data?.lessons, nowMs]
   );
 
   const calendarMonths = useMemo(
@@ -255,7 +277,7 @@ export const PublicSchedulePage: React.FC<PublicSchedulePageProps> = ({
     return buildMonthCalendarCells(selectedCalendarMonth, publicLessons);
   }, [selectedCalendarMonth, publicLessons]);
 
-  const slotGroups = useMemo(() => groupWeekendSlots(publicLessons), [publicLessons]);
+  const slotGroups = useMemo(() => groupWeekendSlots(publicLessons, nowMs), [publicLessons, nowMs]);
 
   const masterclassLessons = useMemo(
     () => publicLessons.filter((lesson) => lesson.lesson_type === 'masterclass'),
@@ -774,6 +796,41 @@ export const PublicSchedulePage: React.FC<PublicSchedulePageProps> = ({
             Выберите удобную группу ниже и нажмите «Записаться» — после выбора абонемента и оплаты
             вы получите ссылку для входа в личный кабинет.
           </p>
+
+          {savedFamilyToken && (
+            <div className="flex flex-col gap-2.5 rounded-2xl border border-[#F3D2B3] bg-[#FDF4ED] p-3.5 sm:flex-row sm:items-center sm:justify-between sm:px-4">
+              <div className="flex items-start gap-2.5 text-xs leading-relaxed text-[#4B5563]">
+                <User className="mt-0.5 h-4 w-4 shrink-0 text-[#C86D2D]" strokeWidth={1.75} />
+                <div>
+                  Вы вошли как{' '}
+                  <span className="font-semibold text-[#111827]">
+                    {familyParentName || 'родитель'}
+                  </span>
+                  . Нажатие «Записаться» сразу запишет вашу семью. Чтобы записать другого ученика
+                  или просматривать сайт без входа, выйдите из аккаунта.
+                </div>
+              </div>
+              <div className="flex shrink-0 flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => onNavigate(`/lk/${savedFamilyToken}`)}
+                  className="min-h-[36px] cursor-pointer rounded-xl border border-[#C86D2D]/30 bg-white px-3 text-xs font-semibold text-[#C86D2D] transition-colors hover:bg-[#FFF9F4]"
+                >
+                  В кабинет
+                </button>
+                {onLogout && (
+                  <button
+                    type="button"
+                    onClick={onLogout}
+                    className="inline-flex min-h-[36px] cursor-pointer items-center gap-1.5 rounded-xl border border-[#E5E7EB] bg-white px-3 text-xs font-semibold text-[#374151] transition-colors hover:border-[#FECACA] hover:bg-[#FEF2F2] hover:text-[#991B1B]"
+                  >
+                    <LogOut className="h-3.5 w-3.5" strokeWidth={1.75} />
+                    <span>Выйти</span>
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
 
           {/* Filter tabs: ONLY Все | Группы | Мастер-классы */}
           <div className="inline-flex flex-wrap gap-1 rounded-xl border border-[#E5E7EB] bg-white p-1">
@@ -2229,9 +2286,15 @@ export const PublicSchedulePage: React.FC<PublicSchedulePageProps> = ({
                           </label>
                           <input
                             type="tel"
+                            inputMode="tel"
+                            autoComplete="tel"
+                            maxLength={18}
                             required
                             value={regPhone}
-                            onChange={(e) => setRegPhone(e.target.value)}
+                            onFocus={() => setRegPhone((prev) => ensureRuPhonePrefix(prev))}
+                            onChange={(e) =>
+                              setRegPhone((prev) => formatRuPhoneInput(e.target.value, prev))
+                            }
                             placeholder="+7 (922) 000-00-00"
                             className="mt-1 min-h-[42px] w-full rounded-xl border border-[#E5E7EB] bg-[#F9FAFB] px-3 text-sm text-[#111827] placeholder-[#9CA3AF] focus:border-[#C86D2D] focus:bg-white focus:outline-none"
                           />

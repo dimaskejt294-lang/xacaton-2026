@@ -91,6 +91,13 @@ export default function App() {
     }
   }, []);
 
+  const handleParentLogout = useCallback(() => {
+    handleTokenInvalid();
+    if (parseRoute(window.location.pathname).view !== 'schedule') {
+      navigate('/');
+    }
+  }, [handleTokenInvalid, navigate]);
+
   const handleToggleTheme = useCallback(() => {
     setTheme((prev) => {
       const next: ThemeMode = prev === 'dark' ? 'light' : 'dark';
@@ -109,6 +116,7 @@ export default function App() {
           onNavigate={navigate}
           savedFamilyToken={savedFamilyToken}
           onTokenValid={handleTokenValid}
+          onLogout={handleParentLogout}
           theme={theme}
           onToggleTheme={handleToggleTheme}
         />
@@ -120,6 +128,7 @@ export default function App() {
               savedFamilyToken={savedFamilyToken}
               onTokenValid={handleTokenValid}
               onTokenInvalid={handleTokenInvalid}
+              onLogout={handleParentLogout}
             />
           )}
 
@@ -128,6 +137,7 @@ export default function App() {
               token={route.familyToken}
               onNavigate={navigate}
               onTokenValid={handleTokenValid}
+              onLogout={handleParentLogout}
             />
           )}
 

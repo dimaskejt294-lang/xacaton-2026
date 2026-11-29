@@ -1377,20 +1377,21 @@ masterRouter.put('/settings', (req, res, next) => {
       );
 
       if (req.body?.apply_capacity_to_upcoming_groups === true) {
+        const nowIso = new Date().toISOString();
         const resUpd = tx
           .prepare(
             `UPDATE lessons
              SET capacity = ?
              WHERE lesson_type = 'group'
                AND is_canceled = 0
-               AND start_time >= datetime('now', '-2 hours')
+               AND start_time > ?
                AND (
                  SELECT COUNT(*)
                  FROM bookings b
                  WHERE b.lesson_id = lessons.id AND b.status IN ('booked', 'attended')
                ) <= ?`
           )
-          .run(defaultGroupCapacity, defaultGroupCapacity);
+          .run(defaultGroupCapacity, nowIso, defaultGroupCapacity);
         updatedLessonsCount = Number(resUpd.changes ?? 0);
       }
     });

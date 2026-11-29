@@ -1,4 +1,15 @@
-import { ArrowRight, HelpCircle, KeyRound, LogIn, Menu, Moon, Phone, Sun, X } from 'lucide-react';
+import {
+  ArrowRight,
+  HelpCircle,
+  KeyRound,
+  LogIn,
+  LogOut,
+  Menu,
+  Moon,
+  Phone,
+  Sun,
+  X,
+} from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
 import React, { useState } from 'react';
 import type { ThemeMode } from '../utils/theme.ts';
@@ -12,6 +23,7 @@ interface TopNavProps {
   onNavigate: (path: string) => void;
   savedFamilyToken: string | null;
   onTokenValid?: (token: string) => void;
+  onLogout?: () => void;
   theme: ThemeMode;
   onToggleTheme: () => void;
 }
@@ -21,6 +33,7 @@ export const TopNav: React.FC<TopNavProps> = ({
   onNavigate,
   savedFamilyToken,
   onTokenValid,
+  onLogout,
   theme,
   onToggleTheme,
 }) => {
@@ -34,6 +47,11 @@ export const TopNav: React.FC<TopNavProps> = ({
   const handleLink = (path: string) => {
     setMobileOpen(false);
     onNavigate(path);
+  };
+
+  const handleLogout = () => {
+    setMobileOpen(false);
+    onLogout?.();
   };
 
   const openLoginModal = () => {
@@ -151,21 +169,49 @@ export const TopNav: React.FC<TopNavProps> = ({
           <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
             <PWAInstallButton variant="nav" familyToken={savedFamilyToken} />
 
-            {activeView !== 'parent' && (
-              <button
-                type="button"
-                onClick={() => {
-                  if (savedFamilyToken) {
-                    handleLink(`/lk/${savedFamilyToken}`);
-                  } else {
-                    openLoginModal();
-                  }
-                }}
-                className="inline-flex min-h-[38px] shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-xl bg-[#C86D2D] px-3 text-xs font-semibold text-white shadow-sm transition-colors hover:bg-[#B05B20] sm:min-h-[40px] sm:px-3.5 sm:text-sm"
-              >
-                <LogIn className="h-3.5 w-3.5 sm:h-4 sm:w-4" strokeWidth={1.75} />
-                <span>{savedFamilyToken ? 'Кабинет' : 'Войти'}</span>
-              </button>
+            {activeView !== 'parent' ? (
+              <>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (savedFamilyToken) {
+                      handleLink(`/lk/${savedFamilyToken}`);
+                    } else {
+                      openLoginModal();
+                    }
+                  }}
+                  className="inline-flex min-h-[38px] shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-xl bg-[#C86D2D] px-2.5 text-xs font-semibold text-white shadow-sm transition-colors hover:bg-[#B05B20] sm:min-h-[40px] sm:px-3.5 sm:text-sm"
+                >
+                  <LogIn
+                    className={`${savedFamilyToken ? 'hidden sm:inline' : ''} h-3.5 w-3.5 sm:h-4 sm:w-4`}
+                    strokeWidth={1.75}
+                  />
+                  <span>{savedFamilyToken ? 'Кабинет' : 'Войти'}</span>
+                </button>
+                {savedFamilyToken && onLogout && (
+                  <button
+                    type="button"
+                    onClick={handleLogout}
+                    title="Выйти из аккаунта на главную"
+                    className="inline-flex min-h-[38px] shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-xl border border-[#E5E7EB] bg-white px-2.5 text-xs font-medium text-[#374151] transition-colors hover:border-[#FECACA] hover:bg-[#FEF2F2] hover:text-[#991B1B] sm:min-h-[40px] sm:px-3.5 sm:text-sm"
+                  >
+                    <LogOut className="h-3.5 w-3.5 sm:h-4 sm:w-4" strokeWidth={1.75} />
+                    <span>Выйти</span>
+                  </button>
+                )}
+              </>
+            ) : (
+              onLogout && (
+                <button
+                  type="button"
+                  onClick={handleLogout}
+                  title="Выйти из кабинета на главную страницу"
+                  className="inline-flex min-h-[38px] shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-xl border border-[#E5E7EB] bg-white px-3 text-xs font-medium text-[#374151] transition-colors hover:border-[#FECACA] hover:bg-[#FEF2F2] hover:text-[#991B1B] sm:min-h-[40px] sm:px-3.5 sm:text-sm"
+                >
+                  <LogOut className="h-3.5 w-3.5 sm:h-4 sm:w-4" strokeWidth={1.75} />
+                  <span>Выйти</span>
+                </button>
+              )
             )}
 
             <button
@@ -227,13 +273,14 @@ export const TopNav: React.FC<TopNavProps> = ({
                 >
                   {savedFamilyToken ? 'Мой личный кабинет' : 'Войти в кабинет по ссылке'}
                 </button>
-                {savedFamilyToken && (
+                {(savedFamilyToken || activeView === 'parent') && onLogout && (
                   <button
                     type="button"
-                    onClick={openLoginModal}
-                    className="min-h-[44px] w-full cursor-pointer rounded-xl px-3 text-left text-xs font-medium text-[#6B7280] hover:bg-[#F5F6F8]"
+                    onClick={handleLogout}
+                    className="inline-flex min-h-[44px] w-full cursor-pointer items-center gap-2 rounded-xl border border-[#E5E7EB] bg-[#F9FAFB] px-3 text-left text-sm font-medium text-[#991B1B] hover:bg-[#FEF2F2]"
                   >
-                    Войти по другой ссылке
+                    <LogOut className="h-4 w-4" strokeWidth={1.75} />
+                    <span>Выйти</span>
                   </button>
                 )}
                 <button

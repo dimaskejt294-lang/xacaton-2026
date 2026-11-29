@@ -44,10 +44,12 @@ import {
   bookingStatusClasses,
   bookingStatusLabel,
   defaultNextWeekendDatetimeLocal,
+  ensureRuPhonePrefix,
   formatBirthDateRu,
   formatDateRu,
   formatDateTimeRu,
   formatMoney,
+  formatRuPhoneInput,
   isoToSurgutDatetimeLocal,
   lessonTypeLabel,
   paymentMethodLabel,
@@ -2732,10 +2734,16 @@ export const MasterPanelPage: React.FC<MasterPanelPageProps> = ({ onNavigate }) 
                           className="min-h-[44px] rounded-xl border border-[#E5E7EB] bg-[#F9FAFB] px-3 text-sm focus:border-[#C86D2D] focus:bg-white focus:outline-none"
                         />
                         <input
-                          type="text"
+                          type="tel"
+                          inputMode="tel"
+                          autoComplete="tel"
+                          maxLength={18}
                           required
                           value={newParentPhone}
-                          onChange={(e) => setNewParentPhone(e.target.value)}
+                          onFocus={() => setNewParentPhone((prev) => ensureRuPhonePrefix(prev))}
+                          onChange={(e) =>
+                            setNewParentPhone((prev) => formatRuPhoneInput(e.target.value, prev))
+                          }
                           placeholder="+7 (922) 000-00-00"
                           className="min-h-[44px] rounded-xl border border-[#E5E7EB] bg-[#F9FAFB] px-3 text-sm focus:border-[#C86D2D] focus:bg-white focus:outline-none"
                         />
@@ -5013,8 +5021,14 @@ export const MasterPanelPage: React.FC<MasterPanelPageProps> = ({ onNavigate }) 
                         <input
                           id="card-parent-phone"
                           type="tel"
+                          inputMode="tel"
+                          autoComplete="tel"
+                          maxLength={18}
                           value={cardPhone}
-                          onChange={(e) => setCardPhone(e.target.value)}
+                          onFocus={() => setCardPhone((prev) => ensureRuPhonePrefix(prev))}
+                          onChange={(e) =>
+                            setCardPhone((prev) => formatRuPhoneInput(e.target.value, prev))
+                          }
                           placeholder="+7 (922) 000-00-00"
                           className="mt-1 min-h-[42px] w-full rounded-xl border border-[#E5E7EB] bg-[#F9FAFB] px-3 text-sm text-[#111827] focus:border-[#C86D2D] focus:bg-white focus:outline-none"
                         />

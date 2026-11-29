@@ -177,10 +177,10 @@ parentRouter.get('/:token', parentReadLimiter, (req, res, next) => {
                 (SELECT COUNT(*) FROM bookings b WHERE b.lesson_id = l.id AND b.status IN ('booked', 'attended')) AS booked_count,
                 (SELECT COUNT(*) FROM waitlist w WHERE w.lesson_id = l.id AND w.status IN ('waiting', 'notified')) AS waitlist_count
          FROM lessons l
-         WHERE l.is_canceled = 0 AND l.start_time >= datetime('now')
+         WHERE l.is_canceled = 0 AND l.start_time > ?
          ORDER BY l.start_time ASC`
       )
-      .all() as Array<{
+      .all(nowIso) as Array<{
       id: number;
       title: string;
       lesson_type: 'group' | 'masterclass' | 'individual' | 'birthday';

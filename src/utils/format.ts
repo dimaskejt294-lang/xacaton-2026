@@ -237,3 +237,71 @@ export function paymentStatusClasses(status: PaymentStatus): string {
       return 'bg-[#FEF2F2] text-[#991B1B]';
   }
 }
+
+function extractRuNationalDigits(rawValue: string): string {
+  let digits = rawValue.replace(/\D/g, '');
+  if (!digits) return '';
+
+  // Fix occasional duplicate country code paste like 77922...
+  if (digits.length >= 11 && digits.startsWith('779')) {
+    digits = digits.slice(1);
+  }
+
+  // Strip Russian country/trunk code (7 or 8) when explicitly typed or prefixed with +7
+  if (rawValue.trim().startsWith('+7') && digits.startsWith('7')) {
+    digits = digits.slice(1);
+  } else if (digits.startsWith('7') || digits.startsWith('8')) {
+    digits = digits.slice(1);
+  }
+
+  return digits.slice(0, 10);
+}
+
+export function ensureRuPhonePrefix(currentValue: string): string {
+  const trimmed = currentValue.trim();
+  if (!trimmed) {
+    return '+7 ';
+  }
+  return formatRuPhoneInput(trimmed);
+}
+
+export function formatRuPhoneInput(rawValue: string, previousValue = ''): string {
+  const trimmed = rawValue.trim();
+  // Allow user to fully clear the field cleanly
+  if (!trimmed || trimmed === '+') {
+    return '';
+  }
+
+  // If user is backspacing from "+7 " / "+7 (" down to "+7", let them clear smoothly
+  const isDeleting = previousValue.length > rawValue.length;
+  if (isDeleting && (trimmed === '+7' || trimmed === '+7 (' || trimmed === '7')) {
+    return '';
+  }
+
+  let national = extractRuNationalDigits(rawValue);
+
+  // If user pressed Backspace on a formatting character like ')' or '-', drop one digit so backspace never gets stuck
+  if (isDeleting && previousValue) {
+    const prevNational = extractRuNationalDigits(previousValue);
+    if (national.length > 0 && national === prevNational) {
+      national = national.slice(0, -1);
+    }
+  }
+
+  if (national.length === 0) {
+    return '+7 ';
+  }
+
+  let formatted = `+7 (${national.slice(0, 3)}`;
+  if (national.length >= 4) {
+    formatted += `) ${national.slice(3, 6)}`;
+  }
+  if (national.length >= 7) {
+    formatted += `-${national.slice(6, 8)}`;
+  }
+  if (national.length >= 9) {
+    formatted += `-${national.slice(8, 10)}`;
+  }
+  return formatted;
+}
+

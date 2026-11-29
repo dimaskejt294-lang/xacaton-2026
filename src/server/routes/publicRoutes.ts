@@ -41,6 +41,7 @@ const registerLimiter = createRateLimiter({
 publicRouter.get('/schedule', (_req, res, next) => {
   try {
     const db = getDb();
+    const nowIso = new Date().toISOString();
     const lessons = db
       .prepare(
         `SELECT l.id, l.title, l.lesson_type, l.start_time, l.duration_minutes,
@@ -48,10 +49,10 @@ publicRouter.get('/schedule', (_req, res, next) => {
                 (SELECT COUNT(*) FROM bookings b WHERE b.lesson_id = l.id AND b.status IN ('booked', 'attended')) AS booked_count,
                 (SELECT COUNT(*) FROM waitlist w WHERE w.lesson_id = l.id AND w.status IN ('waiting', 'notified')) AS waitlist_count
          FROM lessons l
-         WHERE l.is_canceled = 0 AND l.start_time >= datetime('now', '-2 hours')
+         WHERE l.is_canceled = 0 AND l.start_time > ?
          ORDER BY l.start_time ASC`
       )
-      .all() as Array<{
+      .all(nowIso) as Array<{
       id: number;
       title: string;
       lesson_type: 'group' | 'masterclass' | 'individual' | 'birthday';

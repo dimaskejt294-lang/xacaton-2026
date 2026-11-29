@@ -15,6 +15,7 @@ import {
   FileText,
   History,
   Lock,
+  LogOut,
   MessageSquare,
   Plus,
   RefreshCw,
@@ -27,15 +28,17 @@ import {
   X,
 } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { LegalDocKey, LegalDocumentItem, ParentDashboardData } from '../types.ts';
 import { isPlaceholderPhoneDigits } from '../utils/moyklassParser.ts';
 import {
   bookingStatusClasses,
   bookingStatusLabel,
+  ensureRuPhonePrefix,
   formatDateRu,
   formatDateTimeRu,
   formatMoney,
+  formatRuPhoneInput,
   formatSurgutTime,
   lessonTypeLabel,
   paymentMethodLabel,
@@ -77,6 +80,7 @@ interface ParentCabinetPageProps {
   token: string;
   onNavigate: (path: string) => void;
   onTokenValid: (token: string) => void;
+  onLogout?: () => void;
 }
 
 type CabinetTab = 'schedule' | 'upcoming' | 'history' | 'payments' | 'notifications';
@@ -85,6 +89,7 @@ export const ParentCabinetPage: React.FC<ParentCabinetPageProps> = ({
   token,
   onNavigate,
   onTokenValid,
+  onLogout,
 }) => {
   const [data, setData] = useState<ParentDashboardData | null>(null);
   const [loading, setLoading] = useState(true);
@@ -134,6 +139,56 @@ export const ParentCabinetPage: React.FC<ParentCabinetPageProps> = ({
   const [copiedMyLink, setCopiedMyLink] = useState(false);
   const [expandedGroupKey, setExpandedGroupKey] = useState<string | null>(null);
   const [mobileGroupDay, setMobileGroupDay] = useState<'all' | 'sat' | 'sun'>('all');
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+
+  const tabsSectionRef = useRef<HTMLDivElement | null>(null);
+  const tabButtonRefs = useRef<Partial<Record<CabinetTab, HTMLButtonElement | null>>>({});
+
+  const centerTabButtonInStrip = useCallback((tab: CabinetTab) => {
+    const strip = tabsSectionRef.current;
+    const btn = tabButtonRefs.current[tab];
+    if (!strip || !btn) return;
+    const targetLeft = Math.max(
+      0,
+      btn.offsetLeft - (strip.clientWidth - btn.clientWidth) / 2
+    );
+    strip.scrollTo({ left: targetLeft, behavior: 'smooth' });
+  }, []);
+
+  const jumpToTab = useCallback(
+    (tab: CabinetTab, options?: { showAllChildren?: boolean }) => {
+      if (options?.showAllChildren) {
+        setSelectedChildId('all');
+      }
+      setShowProfileEditor(false);
+      setActiveTab(tab);
+
+      window.requestAnimationFrame(() => {
+        window.setTimeout(() => {
+          const strip = tabsSectionRef.current;
+          if (strip) {
+            strip.scrollIntoView({ behavior: 'smooth', block: 'start' });
+          }
+          centerTabButtonInStrip(tab);
+        }, 40);
+      });
+    },
+    [centerTabButtonInStrip]
+  );
+
+  useEffect(() => {
+    const id = window.setInterval(() => setNowMs(Date.now()), 60_000);
+    return () => window.clearInterval(id);
+  }, []);
+
+  const upcomingSchedule = useMemo(
+    () =>
+      (data?.schedule ?? []).filter((l) => {
+        const startMs = Date.parse(l.start_time);
+        return Number.isFinite(startMs) && startMs > nowMs;
+      }),
+    [data?.schedule, nowMs]
+  );
 
   const allConsentsChecked = acceptedOffer && acceptedPersonalData && acceptedPrivacy;
 
@@ -883,8 +938,12 @@ export const ParentCabinetPage: React.FC<ParentCabinetPageProps> = ({
 
           <button
             type="button"
-            onClick={() => setActiveTab('notifications')}
-            className="relative inline-flex min-h-[38px] cursor-pointer items-center gap-1.5 rounded-xl border border-[#E5E7EB] bg-white px-3 py-1.5 text-xs font-medium text-[#111827] shadow-sm transition-colors hover:bg-[#F9FAFB] sm:min-h-[44px] sm:gap-2 sm:px-4 sm:py-2 sm:text-sm"
+            onClick={() => jumpToTab('notifications')}
+            className={`relative inline-flex min-h-[38px] cursor-pointer items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-medium shadow-sm transition-all active:scale-[0.98] sm:min-h-[44px] sm:gap-2 sm:px-4 sm:py-2 sm:text-sm ${
+              activeTab === 'notifications'
+                ? 'border-[#C86D2D] bg-[#FDF4ED] text-[#C86D2D]'
+                : 'border-[#E5E7EB] bg-white text-[#111827] hover:bg-[#F9FAFB]'
+            }`}
           >
             <Bell className="h-3.5 w-3.5 text-[#C86D2D] sm:h-4 sm:w-4" strokeWidth={1.5} />
             <span>Уведомления</span>
@@ -894,6 +953,17 @@ export const ParentCabinetPage: React.FC<ParentCabinetPageProps> = ({
               </span>
             )}
           </button>
+
+          {onLogout && (
+            <button
+              type="button"
+              onClick={onLogout}
+              className="inline-flex min-h-[38px] cursor-pointer items-center gap-1.5 rounded-xl border border-[#E5E7EB] bg-white px-3 py-1.5 text-xs font-medium text-[#6B7280] shadow-sm transition-all hover:border-[#FECACA] hover:bg-[#FEF2F2] hover:text-[#991B1B] active:scale-[0.98] sm:min-h-[44px] sm:gap-2 sm:px-4 sm:py-2 sm:text-sm"
+            >
+              <LogOut className="h-3.5 w-3.5 sm:h-4 sm:w-4" strokeWidth={1.75} />
+              <span>Выйти</span>
+            </button>
+          )}
         </div>
       </div>
 
@@ -1020,8 +1090,14 @@ export const ParentCabinetPage: React.FC<ParentCabinetPageProps> = ({
                   <label className="block text-xs font-medium text-[#4B5563]">Телефон</label>
                   <input
                     type="tel"
+                    inputMode="tel"
+                    autoComplete="tel"
+                    maxLength={18}
                     value={profilePhone}
-                    onChange={(e) => setProfilePhone(e.target.value)}
+                    onFocus={() => setProfilePhone((prev) => ensureRuPhonePrefix(prev))}
+                    onChange={(e) =>
+                      setProfilePhone((prev) => formatRuPhoneInput(e.target.value, prev))
+                    }
                     placeholder="+7 (922) 000-00-00"
                     className="mt-1 min-h-[40px] w-full rounded-xl border border-[#E5E7EB] bg-white px-3 text-sm text-[#111827] focus:border-[#C86D2D] focus:outline-none"
                   />
@@ -1220,8 +1296,14 @@ export const ParentCabinetPage: React.FC<ParentCabinetPageProps> = ({
               <label className="block text-xs font-medium text-[#6B7280]">Номер телефона</label>
               <input
                 type="tel"
+                inputMode="tel"
+                autoComplete="tel"
+                maxLength={18}
                 value={profilePhone}
-                onChange={(e) => setProfilePhone(e.target.value)}
+                onFocus={() => setProfilePhone((prev) => ensureRuPhonePrefix(prev))}
+                onChange={(e) =>
+                  setProfilePhone((prev) => formatRuPhoneInput(e.target.value, prev))
+                }
                 placeholder="+7 (922) 000-00-00"
                 className="mt-1 min-h-[42px] w-full rounded-xl border border-[#E5E7EB] bg-[#F9FAFB] px-3 text-sm text-[#111827] focus:border-[#C86D2D] focus:bg-white focus:outline-none"
               />
@@ -1406,15 +1488,15 @@ export const ParentCabinetPage: React.FC<ParentCabinetPageProps> = ({
               <div className="flex shrink-0 flex-wrap items-center gap-2">
                 <button
                   type="button"
-                  onClick={() => setActiveTab('upcoming')}
-                  className="min-h-[38px] cursor-pointer rounded-xl bg-[#C86D2D] px-3.5 text-xs font-semibold text-white shadow-xs hover:bg-[#B05B20]"
+                  onClick={() => jumpToTab('upcoming', { showAllChildren: true })}
+                  className="min-h-[38px] cursor-pointer rounded-xl bg-[#C86D2D] px-3.5 text-xs font-semibold text-white shadow-xs transition-all hover:bg-[#B05B20] active:scale-[0.98]"
                 >
                   Мои записи ({allUpcoming.length})
                 </button>
                 <button
                   type="button"
-                  onClick={() => setActiveTab('payments')}
-                  className="min-h-[38px] cursor-pointer rounded-xl border border-[#C86D2D]/40 bg-white px-3.5 text-xs font-semibold text-[#C86D2D] hover:bg-[#FFF9F4]"
+                  onClick={() => jumpToTab('payments')}
+                  className="min-h-[38px] cursor-pointer rounded-xl border border-[#C86D2D]/40 bg-white px-3.5 text-xs font-semibold text-[#C86D2D] transition-all hover:bg-[#FFF9F4] active:scale-[0.98]"
                 >
                   Докупить абонемент
                 </button>
@@ -1462,8 +1544,8 @@ export const ParentCabinetPage: React.FC<ParentCabinetPageProps> = ({
 
             <button
               type="button"
-              onClick={() => setActiveTab('payments')}
-              className={`cursor-pointer rounded-lg px-2.5 py-1 font-semibold transition-colors ${
+              onClick={() => jumpToTab('payments')}
+              className={`cursor-pointer rounded-lg px-2.5 py-1 font-semibold transition-all active:scale-[0.98] ${
                 data.total_remaining_lessons <= 1
                   ? 'bg-[#FFFBEB] text-[#92400E] hover:bg-[#FEF3C7]'
                   : 'bg-[#FDF4ED] text-[#C86D2D] hover:bg-[#FCE8D8]'
@@ -1559,7 +1641,10 @@ export const ParentCabinetPage: React.FC<ParentCabinetPageProps> = ({
       </div>
 
       {/* Navigation Tabs */}
-      <div className="mt-4 flex gap-1 overflow-x-auto rounded-2xl border border-[#E5E7EB] bg-white p-1 sm:mt-6 sm:gap-1.5 sm:p-1.5">
+      <div
+        ref={tabsSectionRef}
+        className="mt-4 flex scroll-mt-20 gap-1 overflow-x-auto rounded-2xl border border-[#E5E7EB] bg-white p-1 sm:mt-6 sm:gap-1.5 sm:p-1.5"
+      >
         {(
           [
             { id: 'schedule', label: 'Записаться', icon: Calendar },
@@ -1586,8 +1671,14 @@ export const ParentCabinetPage: React.FC<ParentCabinetPageProps> = ({
           return (
             <button
               key={tab.id}
+              ref={(el) => {
+                tabButtonRefs.current[tab.id] = el;
+              }}
               type="button"
-              onClick={() => setActiveTab(tab.id)}
+              onClick={() => {
+                setActiveTab(tab.id);
+                centerTabButtonInStrip(tab.id);
+              }}
               className={`inline-flex min-h-[38px] shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-xl px-3 text-xs font-medium transition-all duration-150 sm:min-h-[44px] sm:gap-2 sm:px-4 sm:text-sm ${
                 isActive
                   ? 'bg-[#C86D2D] text-white shadow-sm'
@@ -1636,7 +1727,7 @@ export const ParentCabinetPage: React.FC<ParentCabinetPageProps> = ({
                 </div>
               )}
 
-              {data.schedule.length === 0 ? (
+              {upcomingSchedule.length === 0 ? (
                 <div className="rounded-2xl border border-[#E5E7EB] bg-white p-8 text-center text-sm text-[#6B7280]">
                   Предстоящих занятий в расписании пока нет.
                 </div>
@@ -1644,7 +1735,7 @@ export const ParentCabinetPage: React.FC<ParentCabinetPageProps> = ({
                 <div className="space-y-6">
                   {/* 6 Permanent Weekend Group Cards */}
                   {(() => {
-                    const groups = groupWeekendSlots(data.schedule);
+                    const groups = groupWeekendSlots(upcomingSchedule, nowMs);
                     if (groups.length === 0) return null;
                     return (
                       <div>
@@ -1892,7 +1983,7 @@ export const ParentCabinetPage: React.FC<ParentCabinetPageProps> = ({
 
                   {/* Other formats (masterclasses / individual / birthday) */}
                   {(() => {
-                    const otherLessons = data.schedule.filter((l) => l.lesson_type !== 'group');
+                    const otherLessons = upcomingSchedule.filter((l) => l.lesson_type !== 'group');
                     if (otherLessons.length === 0) return null;
                     return (
                       <div>
@@ -2062,7 +2153,7 @@ export const ParentCabinetPage: React.FC<ParentCabinetPageProps> = ({
                   </p>
                   <button
                     type="button"
-                    onClick={() => setActiveTab('schedule')}
+                    onClick={() => jumpToTab('schedule')}
                     className="mt-4 min-h-[44px] cursor-pointer rounded-xl bg-[#C86D2D] px-4 text-sm font-medium text-white"
                   >
                     Открыть расписание
