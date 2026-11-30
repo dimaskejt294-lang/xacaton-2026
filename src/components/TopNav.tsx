@@ -71,7 +71,8 @@ export const TopNav: React.FC<TopNavProps> = ({
     setLinkError(null);
     try {
       const res = await fetch(
-        `/api/public/resolve-link?input=${encodeURIComponent(linkInput.trim())}`
+        `/api/public/resolve-link?input=${encodeURIComponent(linkInput.trim())}`,
+        { cache: 'no-store' }
       );
       const body = (await res.json()) as { token?: string; error?: string };
       if (!res.ok || !body.token) {
@@ -97,11 +98,11 @@ export const TopNav: React.FC<TopNavProps> = ({
           <button
             type="button"
             onClick={() => handleLink('/schedule')}
-            className="flex min-w-0 cursor-pointer items-center gap-2 text-left focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#C86D2D] sm:gap-2.5"
+            className="flex min-w-0 shrink cursor-pointer items-center gap-2 text-left focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#C86D2D] sm:gap-2.5"
           >
-            <BrandLogo variant="theme" className="h-9 w-9 shrink-0 rounded-full sm:h-10 sm:w-10" />
+            <BrandLogo variant="theme" className="h-8 w-8 shrink-0 rounded-full sm:h-10 sm:w-10" />
             <div className="flex min-w-0 flex-col leading-tight">
-              <span className="font-display text-base font-bold tracking-tight text-[#111827]">
+              <span className="whitespace-nowrap font-display text-sm font-bold tracking-tight text-[#111827] sm:text-base">
                 Ясна
               </span>
               <span className="truncate text-[10px] font-medium text-[#6B7280] sm:text-[11px]">
@@ -165,9 +166,11 @@ export const TopNav: React.FC<TopNavProps> = ({
             </button>
           </nav>
 
-          {/* Zone 3: Compact Login Button + Install + Theme + Mobile Menu */}
+          {/* Zone 3: Compact Login Button + Install (desktop) + Theme + Mobile Menu */}
           <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
-            <PWAInstallButton variant="nav" familyToken={savedFamilyToken} />
+            <div className="hidden md:block">
+              <PWAInstallButton variant="nav" familyToken={savedFamilyToken} />
+            </div>
 
             {activeView !== 'parent' ? (
               <>
@@ -273,6 +276,9 @@ export const TopNav: React.FC<TopNavProps> = ({
                 >
                   {savedFamilyToken ? 'Мой личный кабинет' : 'Войти в кабинет по ссылке'}
                 </button>
+                <div className="py-1">
+                  <PWAInstallButton variant="cabinet" familyToken={savedFamilyToken} />
+                </div>
                 {(savedFamilyToken || activeView === 'parent') && onLogout && (
                   <button
                     type="button"
@@ -393,9 +399,8 @@ export const TopNav: React.FC<TopNavProps> = ({
                 {showForgotHelp && (
                   <div className="mt-2.5 rounded-xl border border-[#E5E7EB] bg-[#F9FAFB] p-3.5 text-xs">
                     <p className="leading-relaxed text-[#374151]">
-                      Позвоните или напишите руководителю мастерской{' '}
-                      <strong className="text-[#111827]">Денису Авимскому</strong> — он найдёт вашу
-                      персональную ссылку в системе и отправит её вам лично:
+                      Позвоните или напишите в мастерскую «Ясна» — мы найдём вашу персональную
+                      ссылку в системе и отправим её вам лично:
                     </p>
                     <div className="mt-2.5 flex flex-wrap items-center gap-2">
                       <a

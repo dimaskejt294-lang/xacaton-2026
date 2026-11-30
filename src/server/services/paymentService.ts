@@ -4,7 +4,7 @@ import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { config } from '../config.ts';
 import { getDb, HttpError, runInTransaction } from '../db.ts';
-import { createNotification } from './notificationService.ts';
+import { createMasterNotification, createNotification } from './notificationService.ts';
 import { createYooKassaPayment, fetchYooKassaPayment } from './yookassaService.ts';
 
 interface TariffRow {
@@ -211,6 +211,20 @@ export async function verifyAndApplyYooKassaPayment(
     }
 
     creditPaymentBenefit(db, localPayment);
+
+    const fam = db
+      .prepare('SELECT parent_name, phone FROM families WHERE id = ?')
+      .get(localPayment.family_id) as { parent_name: string; phone: string } | undefined;
+    const who = fam
+      ? `${fam.parent_name}${fam.phone && fam.phone !== 'Не указан' ? ` (${fam.phone})` : ''}`
+      : `Семья #${localPayment.family_id}`;
+    createMasterNotification(
+      'payment',
+      `Новая оплата: ${localPayment.amount.toFixed(0)} ₽`,
+      `${who} оплатил(а) через ЮKassa (${localPayment.amount.toFixed(0)} ₽, занятий: ${localPayment.lessons_count}). Не забудьте прикрепить чек из «Мой налог».`,
+      db
+    );
+
     return { status: 'succeeded', alreadyProcessed: false };
   });
 }
@@ -311,8 +325,8 @@ export function attachReceiptUrl(paymentId: number, receiptUrl: string): void {
   db.prepare('UPDATE payments SET receipt_url = ? WHERE id = ?').run(trimmed, paymentId);
   createNotification(
     payment.family_id,
-    'Добавлен чек по оплате',
-    `К оплате на сумму ${payment.amount.toFixed(0)} ₽ прикреплён чек из «Мой налог». Он доступен в разделе «Оплаты и чеки».`
+    'Электронный чек готов',
+    `Электронный чек по оплате на сумму ${payment.amount.toFixed(0)} ₽ готов. Откройте его в разделе «Оплаты и чеки».`
   );
 }
 
@@ -348,7 +362,7 @@ export function attachReceiptFile(
 
   createNotification(
     payment.family_id,
-    'Загружен файл чека',
-    `К оплате на сумму ${payment.amount.toFixed(0)} ₽ прикреплён файл чека из «Мой налог».`
+    'Электронный чек готов',
+    `Электронный чек по оплате на сумму ${payment.amount.toFixed(0)} ₽ готов. Откройте или скачайте его в разделе «Оплаты и чеки».`
   );
 }

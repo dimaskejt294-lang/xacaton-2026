@@ -19,7 +19,7 @@ import {
   listLegalDocuments,
   parseLegalDocKey,
 } from '../services/legalService.ts';
-import { createNotification } from '../services/notificationService.ts';
+import { createMasterNotification, createNotification } from '../services/notificationService.ts';
 import { createOnlinePaymentForTariff } from '../services/paymentService.ts';
 import { createYooKassaPayment, fetchYooKassaPayment } from '../services/yookassaService.ts';
 import { calculateCheckoutPricing } from '../../utils/pricing.ts';
@@ -372,6 +372,11 @@ publicRouter.post('/book-and-register', registerLimiter, async (req, res, next) 
         created.familyId,
         'Выбран тариф к оплате',
         `Оформлена заявка на тариф «${created.tariff.title}» (${created.tariff.price.toFixed(0)} ₽). Оплата и чек появятся в разделе «Оплаты и чеки».`
+      );
+      createMasterNotification(
+        'payment',
+        `Новая заявка на оплату: ${created.tariff.price.toFixed(0)} ₽`,
+        `${parentName} (${phone}) выбрал(а) тариф «${created.tariff.title}» (${created.tariff.price.toFixed(0)} ₽).`
       );
     }
 
@@ -781,6 +786,15 @@ publicRouter.post('/checkout/:checkoutId/confirm', registerLimiter, async (req, 
         familyId,
         'Личный кабинет создан',
         'Сохраните вашу персональную ссылку для входа — в кабинете видна дата записи, приходят уведомления, чеки и можно докупить абонемент.',
+        txDb
+      );
+
+      createMasterNotification(
+        'payment',
+        `Новая оплата: ${checkout.amount.toFixed(0)} ₽`,
+        `${checkout.parent_name} (${checkout.phone}) оплатил(а) «${subscriptionTitle}» (${
+          checkout.payment_mode === 'yookassa' ? 'ЮKassa' : 'перевод'
+        }, ${checkout.amount.toFixed(0)} ₽). Не забудьте прикрепить чек из «Мой налог».`,
         txDb
       );
 

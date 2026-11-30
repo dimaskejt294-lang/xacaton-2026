@@ -256,6 +256,27 @@ function initializeSchema(db: DatabaseSync): void {
       created_at TEXT NOT NULL,
       completed_at TEXT
     );
+
+    CREATE TABLE IF NOT EXISTS master_push_subscriptions (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      label TEXT NOT NULL DEFAULT 'Мастер',
+      endpoint TEXT NOT NULL UNIQUE,
+      p256dh TEXT NOT NULL,
+      auth TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS master_notifications (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      category TEXT NOT NULL DEFAULT 'general' CHECK(category IN ('booking', 'payment', 'cancel', 'subscription', 'birthday', 'general')),
+      title TEXT NOT NULL,
+      message TEXT NOT NULL,
+      dedupe_key TEXT UNIQUE,
+      is_read INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_master_notifications_created ON master_notifications(created_at DESC);
   `);
 
   const paymentCols = db.prepare('PRAGMA table_info(payments)').all() as Array<{ name: string }>;

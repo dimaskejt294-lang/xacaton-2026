@@ -29,6 +29,9 @@ export default defineConfig(() => {
           display: 'standalone',
           start_url: '/',
           scope: '/',
+          launch_handler: {
+            client_mode: ['navigate-existing', 'auto'],
+          },
           icons: [
             {
               src: '/pwa-192x192.png',
@@ -52,8 +55,17 @@ export default defineConfig(() => {
         },
         workbox: {
           importScripts: ['/sw-push.js'],
+          cleanupOutdatedCaches: true,
+          clientsClaim: true,
+          skipWaiting: true,
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
           navigateFallbackDenylist: [/^\/api\//],
+          runtimeCaching: [
+            {
+              urlPattern: ({ url }) => url.pathname.startsWith('/api/'),
+              handler: 'NetworkOnly',
+            },
+          ],
         },
         devOptions: {
           enabled: true,

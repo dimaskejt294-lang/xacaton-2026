@@ -38,8 +38,23 @@ import {
   saveLegalDocumentFile,
   updateLegalDocumentText,
 } from '../services/legalService.ts';
-import { createNotification } from '../services/notificationService.ts';
-import { sendPushToFamily } from '../services/pushService.ts';
+import {
+  createMasterNotification,
+  createNotification,
+  markAllMasterNotificationsRead,
+  markMasterNotificationRead,
+} from '../services/notificationService.ts';
+import {
+  getUpcomingBirthdays,
+  listMasterPushSubscriptions,
+  processSubscriptionAndBirthdayReminders,
+  processUpcomingLessonReminders,
+  removeMasterPushSubscription,
+  removeMasterPushSubscriptionById,
+  saveMasterPushSubscription,
+  sendPushToFamily,
+  sendPushToMasters,
+} from '../services/pushService.ts';
 import {
   attachReceiptFile,
   attachReceiptUrl,
@@ -515,6 +530,19 @@ masterRouter.get('/dashboard', (_req, res, next) => {
       )
       .all();
 
+    const masterNotifications = db
+      .prepare(
+        `SELECT id, category, title, message, is_read, created_at
+         FROM master_notifications
+         ORDER BY created_at DESC, id DESC
+         LIMIT 100`
+      )
+      .all();
+
+    const unreadMasterRow = db
+      .prepare('SELECT COUNT(*) AS cnt FROM master_notifications WHERE is_read = 0')
+      .get() as { cnt: number };
+
     res.json({
       lessons: enrichedLessons,
       families: enrichedFamilies,
@@ -525,6 +553,10 @@ masterRouter.get('/dashboard', (_req, res, next) => {
       legal_documents: listLegalDocuments(),
       settings,
       db_size_bytes: getDatabaseFileSizeBytes(),
+      master_notifications: masterNotifications,
+      unread_master_notifications_count: unreadMasterRow.cnt,
+      master_push_devices: listMasterPushSubscriptions(),
+      upcoming_birthdays: getUpcomingBirthdays(new Date(), 14),
     });
   } catch (err) {
     next(err);
@@ -1672,6 +1704,99 @@ masterRouter.post('/notifications/broadcast', async (req, res, next) => {
       families_count: families.length,
       push_sent: pushSent,
       push_removed: pushRemoved,
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+masterRouter.post('/push/subscribe', (req, res, next) => {
+  try {
+    const label = sanitizePlainText(req.body?.label, 60) || 'Устройство мастера';
+    const endpoint = typeof req.body?.endpoint === 'string' ? req.body.endpoint : '';
+    const keys = req.body?.keys ?? {};
+    const result = saveMasterPushSubscription(label, {
+      endpoint,
+      keys: {
+        p256dh: typeof keys?.p256dh === 'string' ? keys.p256dh : '',
+        auth: typeof keys?.auth === 'string' ? keys.auth : '',
+      },
+    });
+    res.json({ ok: true, count: result.count, devices: result.devices });
+  } catch (err) {
+    next(err);
+  }
+});
+
+masterRouter.post('/push/unsubscribe', (req, res, next) => {
+  try {
+    const endpoint = typeof req.body?.endpoint === 'string' ? req.body.endpoint : '';
+    const result = removeMasterPushSubscription(endpoint);
+    res.json({ ok: true, count: result.count, devices: result.devices });
+  } catch (err) {
+    next(err);
+  }
+});
+
+masterRouter.delete('/push/devices/:deviceId', (req, res, next) => {
+  try {
+    const deviceId = parsePositiveIntId(req.params.deviceId, 'Некорректный ID устройства');
+    const result = removeMasterPushSubscriptionById(deviceId);
+    res.json({ ok: true, count: result.count, devices: result.devices });
+  } catch (err) {
+    next(err);
+  }
+});
+
+masterRouter.post('/push/test', async (_req, res, next) => {
+  try {
+    const title = 'Проверка уведомлений «Ясна»';
+    const message =
+      'Push-уведомления для мастеров работают! Сюда приходят новые записи, оплаты, отмены, напоминания об абонементах и днях рождения учеников.';
+    createMasterNotification('general', title, message, undefined, { skipPush: true });
+    const delivery = await sendPushToMasters({
+      title,
+      body: message,
+      url: '/master',
+      tag: 'yasna-master-test',
+    });
+    res.json({ ok: true, sent: delivery.sent, removed: delivery.removed });
+  } catch (err) {
+    next(err);
+  }
+});
+
+masterRouter.post('/notifications/:notificationId/read', (req, res, next) => {
+  try {
+    const notificationId = parsePositiveIntId(
+      req.params.notificationId,
+      'Некорректный ID уведомления'
+    );
+    markMasterNotificationRead(notificationId);
+    res.json({ ok: true });
+  } catch (err) {
+    next(err);
+  }
+});
+
+masterRouter.post('/notifications/read-all', (_req, res, next) => {
+  try {
+    markAllMasterNotificationsRead();
+    res.json({ ok: true });
+  } catch (err) {
+    next(err);
+  }
+});
+
+masterRouter.post('/notifications/check-reminders', (_req, res, next) => {
+  try {
+    const lessonReminders = processUpcomingLessonReminders();
+    const subAndBday = processSubscriptionAndBirthdayReminders();
+    res.json({
+      ok: true,
+      lesson_reminders: lessonReminders,
+      master_created: subAndBday.masterCreated,
+      parent_created: subAndBday.parentCreated,
     });
   } catch (err) {
     next(err);

@@ -1,8 +1,6 @@
 import {
   AlertCircle,
   Bell,
-  BellOff,
-  BellRing,
   Calendar,
   Check,
   CheckCircle2,
@@ -20,7 +18,6 @@ import {
   Plus,
   RefreshCw,
   ShieldCheck,
-  Smartphone,
   Star,
   Trash2,
   User,
@@ -48,10 +45,7 @@ import {
   pluralizeYears,
 } from '../utils/format.ts';
 import { computeAgeFromBirthDate } from '../utils/moyklassParser.ts';
-import {
-  getDevicePushStatus,
-  subscribeFamilyPush,
-} from '../utils/pushClient.ts';
+import { setupAutoFamilyPush } from '../utils/pushClient.ts';
 import {
   formatLongDateRu,
   formatShortDateRu,
@@ -78,6 +72,7 @@ function isSafeHttpUrl(rawUrl: string | null | undefined): boolean {
 
 interface ParentCabinetPageProps {
   token: string;
+  isPreview?: boolean;
   onNavigate: (path: string) => void;
   onTokenValid: (token: string) => void;
   onLogout?: () => void;
@@ -87,6 +82,7 @@ type CabinetTab = 'schedule' | 'upcoming' | 'history' | 'payments' | 'notificati
 
 export const ParentCabinetPage: React.FC<ParentCabinetPageProps> = ({
   token,
+  isPreview = false,
   onNavigate,
   onTokenValid,
   onLogout,
@@ -117,10 +113,6 @@ export const ParentCabinetPage: React.FC<ParentCabinetPageProps> = ({
   const [acceptedPrivacy, setAcceptedPrivacy] = useState(false);
   const [checkoutGroupNotice, setCheckoutGroupNotice] = useState<string | null>(null);
   const [previewLegalDoc, setPreviewLegalDoc] = useState<LegalDocumentItem | null>(null);
-  const [pushSupported, setPushSupported] = useState(false);
-  const [pushSubscribedOnDevice, setPushSubscribedOnDevice] = useState(false);
-  const [pushPermission, setPushPermission] = useState<NotificationPermission>('default');
-  const [pushBusy, setPushBusy] = useState(false);
 
   // Student profile editor state
   const [showProfileEditor, setShowProfileEditor] = useState(false);
@@ -193,11 +185,8 @@ export const ParentCabinetPage: React.FC<ParentCabinetPageProps> = ({
   const allConsentsChecked = acceptedOffer && acceptedPersonalData && acceptedPrivacy;
 
   useEffect(() => {
-    void getDevicePushStatus().then((status) => {
-      setPushSupported(status.supported);
-      setPushPermission(status.permission);
-      setPushSubscribedOnDevice(status.subscribed);
-    });
+    if (!token) return;
+    return setupAutoFamilyPush(token);
   }, [token]);
 
   useEffect(() => {
@@ -209,11 +198,17 @@ export const ParentCabinetPage: React.FC<ParentCabinetPageProps> = ({
     };
   }, [previewReceipt]);
 
+  const loadSeqRef = useRef(0);
+
   const loadCabinet = useCallback(async () => {
+    const seq = ++loadSeqRef.current;
     setLoading(true);
     setNotFoundError(null);
     try {
-      const res = await fetch(`/api/lk/${encodeURIComponent(token)}`);
+      const res = await fetch(`/api/lk/${encodeURIComponent(token)}`, {
+        cache: 'no-store',
+      });
+      if (seq !== loadSeqRef.current) return;
       if (!res.ok) {
         const body = (await res.json().catch(() => ({}))) as { error?: string };
         setNotFoundError(
@@ -223,8 +218,11 @@ export const ParentCabinetPage: React.FC<ParentCabinetPageProps> = ({
         return;
       }
       const json = (await res.json()) as ParentDashboardData;
+      if (seq !== loadSeqRef.current) return;
       setData(json);
-      onTokenValid(token);
+      if (!isPreview) {
+        onTokenValid(token);
+      }
       setProfileChildren(
         json.children.length > 0
           ? json.children.map((c) => ({
@@ -267,9 +265,11 @@ export const ParentCabinetPage: React.FC<ParentCabinetPageProps> = ({
     } catch {
       setNotFoundError('Не удалось загрузить данные кабинета. Попробуйте обновить страницу.');
     } finally {
-      setLoading(false);
+      if (seq === loadSeqRef.current) {
+        setLoading(false);
+      }
     }
-  }, [token, onTokenValid]);
+  }, [token, isPreview, onTokenValid]);
 
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
@@ -622,81 +622,6 @@ export const ParentCabinetPage: React.FC<ParentCabinetPageProps> = ({
     }
   };
 
-  const handleEnablePush = async () => {
-    setBanner(null);
-    setPushBusy(true);
-    try {
-      const result = await subscribeFamilyPush(token);
-      if ('Notification' in window) {
-        setPushPermission(Notification.permission);
-      }
-      if (!result.ok) {
-        setBanner({ type: 'error', text: result.message });
-        return;
-      }
-      setPushSubscribedOnDevice(true);
-      setBanner({ type: 'success', text: result.message });
-      await loadCabinet();
-    } finally {
-      setPushBusy(false);
-    }
-  };
-
-  const handleDisablePush = async () => {
-    setBanner(null);
-    setPushBusy(true);
-    try {
-      const registration = await navigator.serviceWorker.ready;
-      const subscription = await registration.pushManager.getSubscription();
-      if (subscription) {
-        const endpoint = subscription.endpoint;
-        await subscription.unsubscribe();
-        await fetch(`/api/lk/${encodeURIComponent(token)}/push/unsubscribe`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ endpoint }),
-        });
-      }
-      setPushSubscribedOnDevice(false);
-      setBanner({
-        type: 'success',
-        text: 'Push-уведомления на этом устройстве отключены.',
-      });
-      await loadCabinet();
-    } catch {
-      setBanner({ type: 'error', text: 'Не удалось отключить уведомления' });
-    } finally {
-      setPushBusy(false);
-    }
-  };
-
-  const handleTestPush = async () => {
-    setBanner(null);
-    setPushBusy(true);
-    try {
-      const res = await fetch(`/api/lk/${encodeURIComponent(token)}/push/test`, {
-        method: 'POST',
-      });
-      const body = (await res.json()) as { sent?: number; error?: string };
-      if (!res.ok) {
-        setBanner({ type: 'error', text: body.error || 'Ошибка отправки тестового уведомления' });
-        return;
-      }
-      setBanner({
-        type: 'success',
-        text:
-          (body.sent ?? 0) > 0
-            ? `Тестовое уведомление отправлено на устройство (${body.sent}).`
-            : 'Уведомление добавлено в кабинет, но активных push-устройств пока нет.',
-      });
-      await loadCabinet();
-    } catch {
-      setBanner({ type: 'error', text: 'Ошибка сети при отправке тестового уведомления' });
-    } finally {
-      setPushBusy(false);
-    }
-  };
-
   const handleSubmitReview = async (e: React.FormEvent) => {
     e.preventDefault();
     setBanner(null);
@@ -867,6 +792,18 @@ export const ParentCabinetPage: React.FC<ParentCabinetPageProps> = ({
 
   return (
     <div className="mx-auto w-full max-w-5xl overflow-x-clip px-3 py-4 sm:px-6 sm:py-8">
+      {isPreview && (
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-[#F3D2B3] bg-[#FDF4ED] px-4 py-2.5 text-xs text-[#9A4E1A]">
+          <span>Режим просмотра из панели мастера — ваша личная сессия не изменена.</span>
+          <button
+            type="button"
+            onClick={() => onNavigate('/master')}
+            className="cursor-pointer rounded-lg bg-[#C86D2D] px-3 py-1.5 font-semibold text-white hover:bg-[#B05B20]"
+          >
+            Вернуться в панель мастера
+          </button>
+        </div>
+      )}
       {/* Header row */}
       <div className="flex flex-wrap items-center justify-between gap-3 sm:gap-4">
         <div>
@@ -918,23 +855,9 @@ export const ParentCabinetPage: React.FC<ParentCabinetPageProps> = ({
             variant="cabinet"
             familyToken={token}
             onPushEnabled={() => {
-              setPushSubscribedOnDevice(true);
-              setPushPermission('granted');
               void loadCabinet();
             }}
           />
-
-          {!pushSubscribedOnDevice && (
-            <button
-              type="button"
-              disabled={pushBusy}
-              onClick={() => void handleEnablePush()}
-              className="inline-flex min-h-[38px] cursor-pointer items-center gap-1.5 rounded-xl bg-[#C86D2D] px-3 py-1.5 text-xs font-medium text-white shadow-sm transition-colors hover:bg-[#B05B20] disabled:opacity-60 sm:min-h-[44px] sm:gap-2 sm:px-4 sm:py-2 sm:text-sm"
-            >
-              <BellRing className="h-3.5 w-3.5 sm:h-4 sm:w-4" strokeWidth={1.75} />
-              <span>{pushBusy ? 'Подключение...' : 'Уведомления на телефон'}</span>
-            </button>
-          )}
 
           <button
             type="button"
@@ -2761,92 +2684,6 @@ export const ParentCabinetPage: React.FC<ParentCabinetPageProps> = ({
               transition={{ duration: 0.16 }}
               className="space-y-5"
             >
-              {/* PWA Home Screen & Phone Web Push Card */}
-              <div className="rounded-2xl border border-[#E5E7EB] bg-white p-5 shadow-[0_1px_3px_rgba(0,0,0,0.04)]">
-                <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-center">
-                  <div>
-                    <div className="flex items-center gap-2">
-                      <Smartphone className="h-4 w-4 text-[#C86D2D]" strokeWidth={1.75} />
-                      <h2 className="font-display text-base font-semibold text-[#111827]">
-                        Уведомления на телефон и иконка на экране
-                      </h2>
-                    </div>
-                    <p className="mt-1 text-xs leading-relaxed text-[#6B7280]">
-                      Закрепите личный кабинет на рабочем столе и включите push-уведомления:
-                      будут приходить чеки об оплате, подтверждения записи, отметки посещаемости
-                      (был/пропустил) и напоминание за 24 часа до занятия.
-                    </p>
-                  </div>
-
-                  <div className="flex flex-wrap items-center gap-2">
-                    <PWAInstallButton
-                      variant="cabinet"
-                      familyToken={token}
-                      onPushEnabled={() => {
-                        setPushSubscribedOnDevice(true);
-                        setPushPermission('granted');
-                        void loadCabinet();
-                      }}
-                    />
-                    {pushSubscribedOnDevice ? (
-                      <>
-                        <button
-                          type="button"
-                          disabled={pushBusy}
-                          onClick={() => void handleTestPush()}
-                          className="inline-flex min-h-[40px] cursor-pointer items-center gap-1.5 rounded-xl bg-[#C86D2D] px-3.5 text-xs font-semibold text-white hover:bg-[#B05B20] disabled:opacity-60"
-                        >
-                          <BellRing className="h-3.5 w-3.5" strokeWidth={1.75} />
-                          Проверить push
-                        </button>
-                        <button
-                          type="button"
-                          disabled={pushBusy}
-                          onClick={() => void handleDisablePush()}
-                          className="inline-flex min-h-[40px] cursor-pointer items-center gap-1.5 rounded-xl border border-[#E5E7EB] bg-white px-3 text-xs font-medium text-[#6B7280] hover:bg-[#F9FAFB]"
-                        >
-                          <BellOff className="h-3.5 w-3.5" strokeWidth={1.5} />
-                          Отключить
-                        </button>
-                      </>
-                    ) : (
-                      <button
-                        type="button"
-                        disabled={pushBusy}
-                        onClick={() => void handleEnablePush()}
-                        className="inline-flex min-h-[40px] cursor-pointer items-center gap-1.5 rounded-xl bg-[#C86D2D] px-4 text-xs font-semibold text-white hover:bg-[#B05B20] disabled:opacity-60"
-                      >
-                        <BellRing className="h-3.5 w-3.5" strokeWidth={1.75} />
-                        {pushBusy ? 'Подключение...' : 'Включить уведомления'}
-                      </button>
-                    )}
-                  </div>
-                </div>
-
-                <div className="mt-3 flex flex-wrap items-center gap-3 border-t border-[#F3F4F6] pt-3 text-xs text-[#6B7280]">
-                  <span
-                    className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 font-semibold ${
-                      pushSubscribedOnDevice
-                        ? 'bg-[#ECFDF5] text-[#065F46]'
-                        : 'bg-[#F3F4F6] text-[#6B7280]'
-                    }`}
-                  >
-                    {pushSubscribedOnDevice
-                      ? 'Это устройство подключено'
-                      : pushPermission === 'denied'
-                        ? 'Уведомления заблокированы в браузере'
-                        : 'Это устройство ещё не подключено'}
-                  </span>
-                  <span className="tabular-nums">
-                    Активных устройств семьи: {data.push_subscription_count ?? 0}
-                  </span>
-                  <span>
-                    На iPhone/iPad: сначала «Поделиться → На экран „Домой“», затем включите
-                    уведомления.
-                  </span>
-                </div>
-              </div>
-
               <div className="rounded-2xl border border-[#E5E7EB] bg-white shadow-[0_1px_3px_rgba(0,0,0,0.04)]">
                 <div className="flex items-center justify-between border-b border-[#E5E7EB] px-5 py-4">
                   <h2 className="font-display text-base font-semibold text-[#111827]">

@@ -182,3 +182,212 @@ export async function subscribeFamilyPush(
     };
   }
 }
+
+export async function subscribeMasterPush(
+  label: string,
+  sessionToken?: string | null
+): Promise<{ ok: boolean; message: string; count?: number }> {
+  if (!isPushSupported()) {
+    return {
+      ok: false,
+      message:
+        'Этот браузер пока не поддерживает push-уведомления. На iPhone сначала закрепите сайт на экран «Домой» в Safari и откройте иконку.',
+    };
+  }
+
+  try {
+    const permission = await Notification.requestPermission();
+    if (permission !== 'granted') {
+      return {
+        ok: false,
+        message:
+          'Доступ к уведомлениям отклонён в настройках браузера. Разрешите уведомления для «Ясна» и попробуйте снова.',
+      };
+    }
+
+    const { publicKey, error } = await fetchServerVapidPublicKey();
+    if (!publicKey) {
+      return {
+        ok: false,
+        message: error || 'Не удалось получить ключ push-сервера',
+      };
+    }
+
+    const registration = await navigator.serviceWorker.ready;
+    let subscription = await registration.pushManager.getSubscription();
+    if (!subscription) {
+      subscription = await registration.pushManager.subscribe({
+        userVisibleOnly: true,
+        applicationServerKey: urlBase64ToUint8Array(publicKey),
+      });
+    }
+
+    const subJson = subscription.toJSON();
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+    };
+    if (sessionToken) {
+      headers.Authorization = `Bearer ${sessionToken}`;
+    }
+
+    const subRes = await fetch('/api/master/push/subscribe', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers,
+      body: JSON.stringify({
+        label: label.trim() || 'Устройство мастера',
+        endpoint: subJson.endpoint,
+        keys: subJson.keys,
+      }),
+    });
+
+    if (!subRes.ok) {
+      const errBody = (await subRes.json().catch(() => ({}))) as { error?: string };
+      return {
+        ok: false,
+        message: errBody.error || 'Не удалось подключить устройство мастера к уведомлениям',
+      };
+    }
+
+    const data = (await subRes.json().catch(() => ({}))) as { count?: number };
+    return {
+      ok: true,
+      count: data.count,
+      message:
+        'Устройство подключено! Теперь сюда будут приходить push-уведомления о новых записях, оплатах, отменах, заканчивающихся абонементах и днях рождения учеников.',
+    };
+  } catch (err) {
+    console.error('[PushClient] Ошибка подключения push мастера:', err);
+    return {
+      ok: false,
+      message:
+        'Не удалось включить push-уведомления. Убедитесь, что сайт открыт по HTTPS или с рабочего стола.',
+    };
+  }
+}
+
+export async function unsubscribeMasterPush(
+  sessionToken?: string | null
+): Promise<{ ok: boolean; message: string }> {
+  if (!isPushSupported()) {
+    return { ok: false, message: 'Браузер не поддерживает push-уведомления' };
+  }
+  try {
+    const registration = await navigator.serviceWorker.ready;
+    const subscription = await registration.pushManager.getSubscription();
+    const endpoint = subscription?.endpoint || '';
+
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+    };
+    if (sessionToken) {
+      headers.Authorization = `Bearer ${sessionToken}`;
+    }
+
+    if (endpoint) {
+      await fetch('/api/master/push/unsubscribe', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers,
+        body: JSON.stringify({ endpoint }),
+      });
+    }
+
+    return {
+      ok: true,
+      message: 'Текущее устройство отключено от уведомлений мастера.',
+    };
+  } catch (err) {
+    console.error('[PushClient] Ошибка отключения push мастера:', err);
+    return {
+      ok: false,
+      message: 'Не удалось отключить устройство от уведомлений.',
+    };
+  }
+}
+
+export function setupAutoFamilyPush(token: string | null | undefined): () => void {
+  if (!token || !isPushSupported()) {
+    return () => {};
+  }
+
+  let disposed = false;
+  let inFlight = false;
+  let subscribed = false;
+
+  const attempt = async () => {
+    if (disposed || inFlight || subscribed) return;
+    if (Notification.permission === 'denied') return;
+    inFlight = true;
+    try {
+      const res = await subscribeFamilyPush(token);
+      if (res.ok) {
+        subscribed = true;
+      }
+    } catch {
+      // Ignore silent auto-subscribe errors
+    } finally {
+      inFlight = false;
+    }
+  };
+
+  void attempt();
+
+  const onFirstInteraction = () => {
+    if (!subscribed && Notification.permission !== 'denied') {
+      void attempt();
+    }
+    if (subscribed || Notification.permission === 'denied') {
+      window.removeEventListener('pointerdown', onFirstInteraction);
+    }
+  };
+
+  window.addEventListener('pointerdown', onFirstInteraction, { passive: true });
+  return () => {
+    disposed = true;
+    window.removeEventListener('pointerdown', onFirstInteraction);
+  };
+}
+
+export function setupAutoMasterPush(sessionToken?: string | null): () => void {
+  if (!isPushSupported()) {
+    return () => {};
+  }
+
+  let disposed = false;
+  let inFlight = false;
+  let subscribed = false;
+
+  const attempt = async () => {
+    if (disposed || inFlight || subscribed) return;
+    if (Notification.permission === 'denied') return;
+    inFlight = true;
+    try {
+      const res = await subscribeMasterPush('Аккаунт мастера', sessionToken);
+      if (res.ok) {
+        subscribed = true;
+      }
+    } catch {
+      // Ignore silent auto-subscribe errors
+    } finally {
+      inFlight = false;
+    }
+  };
+
+  void attempt();
+
+  const onFirstInteraction = () => {
+    if (!subscribed && Notification.permission !== 'denied') {
+      void attempt();
+    }
+    if (subscribed || Notification.permission === 'denied') {
+      window.removeEventListener('pointerdown', onFirstInteraction);
+    }
+  };
+
+  window.addEventListener('pointerdown', onFirstInteraction, { passive: true });
+  return () => {
+    disposed = true;
+    window.removeEventListener('pointerdown', onFirstInteraction);
+  };
+}

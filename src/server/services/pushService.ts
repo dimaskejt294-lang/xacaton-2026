@@ -342,6 +342,128 @@ export async function sendPushToFamily(
   return { sent, removed };
 }
 
+export interface MasterPushDeviceInfo {
+  id: number;
+  label: string;
+  created_at: string;
+}
+
+export function listMasterPushSubscriptions(): MasterPushDeviceInfo[] {
+  const db = getDb();
+  return db
+    .prepare('SELECT id, label, created_at FROM master_push_subscriptions ORDER BY id DESC')
+    .all() as unknown as MasterPushDeviceInfo[];
+}
+
+export function saveMasterPushSubscription(
+  label: string,
+  input: PushSubscriptionInput
+): { count: number; devices: MasterPushDeviceInfo[] } {
+  const endpoint = validatePushEndpoint(input?.endpoint);
+  const p256dh = typeof input?.keys?.p256dh === 'string' ? input.keys.p256dh.trim() : '';
+  const auth = typeof input?.keys?.auth === 'string' ? input.keys.auth.trim() : '';
+  if (!p256dh || p256dh.length > 512 || !auth || auth.length > 256) {
+    throw new HttpError(400, 'Некорректные ключи шифрования push-подписки');
+  }
+  const safeLabel =
+    String(label || '')
+      .replace(/[\u0000-\u001F\u007F]/g, ' ')
+      .trim()
+      .slice(0, 60) || 'Устройство мастера';
+
+  const db = getDb();
+  const now = new Date().toISOString();
+  db.prepare(
+    `INSERT INTO master_push_subscriptions (label, endpoint, p256dh, auth, created_at)
+     VALUES (?, ?, ?, ?, ?)
+     ON CONFLICT(endpoint) DO UPDATE SET
+       label = excluded.label,
+       p256dh = excluded.p256dh,
+       auth = excluded.auth,
+       created_at = excluded.created_at`
+  ).run(safeLabel, endpoint, p256dh, auth, now);
+
+  const devices = listMasterPushSubscriptions();
+  return { count: devices.length, devices };
+}
+
+export function removeMasterPushSubscription(endpoint: string): {
+  count: number;
+  devices: MasterPushDeviceInfo[];
+} {
+  const trimmed = typeof endpoint === 'string' ? endpoint.trim() : '';
+  const db = getDb();
+  if (trimmed) {
+    db.prepare('DELETE FROM master_push_subscriptions WHERE endpoint = ?').run(trimmed);
+  }
+  const devices = listMasterPushSubscriptions();
+  return { count: devices.length, devices };
+}
+
+export function removeMasterPushSubscriptionById(id: number): {
+  count: number;
+  devices: MasterPushDeviceInfo[];
+} {
+  const db = getDb();
+  db.prepare('DELETE FROM master_push_subscriptions WHERE id = ?').run(id);
+  const devices = listMasterPushSubscriptions();
+  return { count: devices.length, devices };
+}
+
+export async function sendPushToMasters(
+  payload: PushPayload
+): Promise<{ sent: number; removed: number }> {
+  const db = getDb();
+  const subs = db
+    .prepare('SELECT id, endpoint, p256dh, auth FROM master_push_subscriptions')
+    .all() as unknown as PushSubscriptionRow[];
+
+  if (subs.length === 0) {
+    return { sent: 0, removed: 0 };
+  }
+
+  ensureVapidConfig();
+
+  const bodyJson = JSON.stringify({
+    title: payload.title,
+    body: payload.body,
+    url: payload.url || '/master',
+    tag: payload.tag || 'yasna-master-notification',
+  });
+
+  let sent = 0;
+  let removed = 0;
+
+  await Promise.allSettled(
+    subs.map(async (sub) => {
+      try {
+        await webpush.sendNotification(
+          {
+            endpoint: sub.endpoint,
+            keys: { p256dh: sub.p256dh, auth: sub.auth },
+          },
+          bodyJson,
+          { TTL: 24 * 3600 }
+        );
+        sent += 1;
+      } catch (err) {
+        const statusCode =
+          typeof err === 'object' && err !== null && 'statusCode' in err
+            ? Number((err as { statusCode?: unknown }).statusCode)
+            : 0;
+        if (statusCode === 404 || statusCode === 410) {
+          db.prepare('DELETE FROM master_push_subscriptions WHERE id = ?').run(sub.id);
+          removed += 1;
+        } else {
+          console.warn('[Ясна Push Master] Ошибка отправки на устройство мастера:', statusCode, err);
+        }
+      }
+    })
+  );
+
+  return { sent, removed };
+}
+
 function formatLessonStartRu(isoDate: string): string {
   return new Date(isoDate).toLocaleString('ru-RU', {
     timeZone: 'Asia/Yekaterinburg',
@@ -352,9 +474,135 @@ function formatLessonStartRu(isoDate: string): string {
   });
 }
 
+function getSurgutDateParts(date: Date): { year: number; month: number; day: number; timeStr: string } {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Yekaterinburg',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  }).formatToParts(date);
+  const getVal = (type: string) => parts.find((p) => p.type === type)?.value ?? '00';
+  return {
+    year: Number(getVal('year')),
+    month: Number(getVal('month')),
+    day: Number(getVal('day')),
+    timeStr: `${getVal('hour')}:${getVal('minute')}`,
+  };
+}
+
+function parseBirthDateDayMonthYear(
+  raw: string | null | undefined
+): { day: number; month: number; year: number | null } | null {
+  if (!raw || typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  const ruMatch = trimmed.match(/^(\d{1,2})\.(\d{1,2})(?:\.(\d{4}))?$/);
+  if (ruMatch) {
+    const day = Number(ruMatch[1]);
+    const month = Number(ruMatch[2]);
+    const year = ruMatch[3] ? Number(ruMatch[3]) : null;
+    if (month >= 1 && month <= 12 && day >= 1 && day <= 31) {
+      return { day, month, year };
+    }
+  }
+  const isoMatch = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (isoMatch) {
+    const year = Number(isoMatch[1]);
+    const month = Number(isoMatch[2]);
+    const day = Number(isoMatch[3]);
+    if (month >= 1 && month <= 12 && day >= 1 && day <= 31) {
+      return { day, month, year };
+    }
+  }
+  return null;
+}
+
+function pluralizeYearsRu(age: number): string {
+  const mod10 = age % 10;
+  const mod100 = age % 100;
+  if (mod10 === 1 && mod100 !== 11) return `${age} год`;
+  if (mod10 >= 2 && mod10 <= 4 && (mod100 < 12 || mod100 > 14)) return `${age} года`;
+  return `${age} лет`;
+}
+
+export interface UpcomingBirthdayItem {
+  child_id: number;
+  child_name: string;
+  family_id: number;
+  parent_name: string;
+  phone: string;
+  birth_date: string;
+  days_until: number;
+  turning_age: number | null;
+  date_label: string;
+}
+
+export function getUpcomingBirthdays(
+  nowDate: Date = new Date(),
+  withinDays = 14
+): UpcomingBirthdayItem[] {
+  const db = getDb();
+  const rows = db
+    .prepare(
+      `SELECT c.id AS child_id, c.name AS child_name, c.birth_date, c.family_id,
+              f.parent_name, f.phone
+       FROM children c
+       JOIN families f ON f.id = c.family_id
+       WHERE c.birth_date IS NOT NULL AND TRIM(c.birth_date) != ''`
+    )
+    .all() as Array<{
+    child_id: number;
+    child_name: string;
+    birth_date: string;
+    family_id: number;
+    parent_name: string;
+    phone: string;
+  }>;
+
+  const today = getSurgutDateParts(nowDate);
+  const todayUtcMs = Date.UTC(today.year, today.month - 1, today.day);
+  const results: UpcomingBirthdayItem[] = [];
+
+  for (const row of rows) {
+    const parsed = parseBirthDateDayMonthYear(row.birth_date);
+    if (!parsed) continue;
+
+    let targetYear = today.year;
+    let bdayUtcMs = Date.UTC(targetYear, parsed.month - 1, parsed.day);
+    if (bdayUtcMs < todayUtcMs) {
+      targetYear += 1;
+      bdayUtcMs = Date.UTC(targetYear, parsed.month - 1, parsed.day);
+    }
+
+    const daysUntil = Math.round((bdayUtcMs - todayUtcMs) / (24 * 60 * 60 * 1000));
+    if (daysUntil >= 0 && daysUntil <= withinDays) {
+      const turningAge =
+        parsed.year && targetYear > parsed.year && targetYear - parsed.year <= 99
+          ? targetYear - parsed.year
+          : null;
+      results.push({
+        child_id: row.child_id,
+        child_name: row.child_name,
+        family_id: row.family_id,
+        parent_name: row.parent_name,
+        phone: row.phone,
+        birth_date: row.birth_date,
+        days_until: daysUntil,
+        turning_age: turningAge,
+        date_label: `${String(parsed.day).padStart(2, '0')}.${String(parsed.month).padStart(2, '0')}`,
+      });
+    }
+  }
+
+  return results.sort((a, b) => a.days_until - b.days_until || a.child_name.localeCompare(b.child_name, 'ru'));
+}
+
 export function processUpcomingLessonReminders(nowDate: Date = new Date()): number {
   const nowIso = nowDate.toISOString();
   const horizonIso = new Date(nowDate.getTime() + 24 * 60 * 60 * 1000).toISOString();
+  const todayParts = getSurgutDateParts(nowDate);
 
   const candidates = runInTransaction((db) => {
     const rows = db
@@ -386,10 +634,17 @@ export function processUpcomingLessonReminders(nowDate: Date = new Date()): numb
         )
         .run(nowIso, row.booking_id);
       if (upd.changes > 0) {
-        const title = 'Напоминание о занятии';
-        const message = `Напоминаем: ${row.child_name} записан(а) на «${row.lesson_title}» (${formatLessonStartRu(
+        const lessonParts = getSurgutDateParts(new Date(row.start_time));
+        const isSameDay =
+          lessonParts.year === todayParts.year &&
+          lessonParts.month === todayParts.month &&
+          lessonParts.day === todayParts.day;
+        const title = isSameDay
+          ? `Сегодня в ${lessonParts.timeStr} занятие`
+          : `Завтра в ${lessonParts.timeStr} занятие`;
+        const message = `${row.child_name} ждём на «${row.lesson_title}» (${formatLessonStartRu(
           row.start_time
-        )}). Ждём вас в мастерской «Ясна»!`;
+        )}). Мастерская «Ясна», ул. 30 лет Победы, 21/3.`;
         db.prepare(
           `INSERT INTO notifications (family_id, title, message, is_read, created_at)
            VALUES (?, ?, ?, 0, ?)`
@@ -414,23 +669,182 @@ export function processUpcomingLessonReminders(nowDate: Date = new Date()): numb
   return candidates.length;
 }
 
+export function processSubscriptionAndBirthdayReminders(nowDate: Date = new Date()): {
+  masterCreated: number;
+  parentCreated: number;
+} {
+  const nowIso = nowDate.toISOString();
+  const sevenDaysIso = new Date(nowDate.getTime() + 7 * 24 * 60 * 60 * 1000).toISOString();
+  const todayParts = getSurgutDateParts(nowDate);
+
+  const upcomingBirthdays = getUpcomingBirthdays(nowDate, 3);
+
+  const created = runInTransaction((db) => {
+    const masterPushes: Array<{ title: string; body: string; tag: string }> = [];
+    const parentPushes: Array<{ familyId: number; title: string; body: string; tag: string }> = [];
+
+    const insertMasterIfNew = (
+      category: 'subscription' | 'birthday',
+      title: string,
+      message: string,
+      dedupeKey: string
+    ) => {
+      const res = db
+        .prepare(
+          `INSERT OR IGNORE INTO master_notifications (category, title, message, dedupe_key, is_read, created_at)
+           VALUES (?, ?, ?, ?, 0, ?)`
+        )
+        .run(category, title, message, dedupeKey, nowIso);
+      if (res.changes > 0) {
+        masterPushes.push({ title, body: message, tag: `yasna-master-${category}` });
+      }
+    };
+
+    // 1. Expiring or low-balance subscriptions (<= 1 lesson OR expires within 7 days)
+    const expiringSubs = db
+      .prepare(
+        `SELECT s.id, s.family_id, s.title, s.remaining_lessons, s.expires_at,
+                f.parent_name, f.phone
+         FROM subscriptions s
+         JOIN families f ON f.id = s.family_id
+         WHERE s.remaining_lessons > 0
+           AND s.expires_at > ?
+           AND (s.remaining_lessons = 1 OR s.expires_at <= ?)
+         ORDER BY s.expires_at ASC`
+      )
+      .all(nowIso, sevenDaysIso) as Array<{
+      id: number;
+      family_id: number;
+      title: string;
+      remaining_lessons: number;
+      expires_at: string;
+      parent_name: string;
+      phone: string;
+    }>;
+
+    for (const sub of expiringSubs) {
+      const childRows = db
+        .prepare('SELECT name FROM children WHERE family_id = ? ORDER BY id ASC')
+        .all(sub.family_id) as Array<{ name: string }>;
+      const childList = childRows.map((c) => c.name).join(', ');
+      const who = childList ? `${sub.parent_name} (${childList})` : sub.parent_name;
+      const expDateRu = new Date(sub.expires_at).toLocaleDateString('ru-RU', {
+        timeZone: 'Asia/Yekaterinburg',
+      });
+
+      if (sub.remaining_lessons === 1) {
+        insertMasterIfNew(
+          'subscription',
+          'Осталось 1 занятие в абонементе',
+          `У семьи ${who} остался 1 урок по тарифу «${sub.title}» (до ${expDateRu}).`,
+          `sub-low-master:${sub.id}`
+        );
+      }
+
+      if (sub.expires_at <= sevenDaysIso) {
+        insertMasterIfNew(
+          'subscription',
+          'Истекает срок абонемента',
+          `У семьи ${who} истекает «${sub.title}» ${expDateRu} (осталось занятий: ${sub.remaining_lessons}).`,
+          `sub-exp-master:${sub.id}`
+        );
+
+        // Also gently remind parent once if <= 3 days left
+        const daysToExpiry =
+          (new Date(sub.expires_at).getTime() - nowDate.getTime()) / (24 * 60 * 60 * 1000);
+        if (daysToExpiry <= 3) {
+          const alreadyNotified = db
+            .prepare(
+              `SELECT 1 FROM notifications
+               WHERE family_id = ? AND title = 'Заканчивается срок абонемента' AND message LIKE ?
+               LIMIT 1`
+            )
+            .get(sub.family_id, `%${expDateRu}%`);
+          if (!alreadyNotified) {
+            const pTitle = 'Заканчивается срок абонемента';
+            const pMsg = `Срок вашего абонемента «${sub.title}» заканчивается ${expDateRu} (осталось занятий: ${sub.remaining_lessons}). Запишитесь на занятие или продлите абонемент в разделе «Оплаты и чеки».`;
+            db.prepare(
+              `INSERT INTO notifications (family_id, title, message, is_read, created_at)
+               VALUES (?, ?, ?, 0, ?)`
+            ).run(sub.family_id, pTitle, pMsg, nowIso);
+            parentPushes.push({
+              familyId: sub.family_id,
+              title: pTitle,
+              body: pMsg,
+              tag: `yasna-sub-exp-${sub.id}`,
+            });
+          }
+        }
+      }
+    }
+
+    // 2. Student birthdays (today or in 1..3 days)
+    for (const bday of upcomingBirthdays) {
+      const yearKey = bday.days_until === 0 ? todayParts.year : todayParts.year;
+      const agePart = bday.turning_age ? ` (исполняется ${pluralizeYearsRu(bday.turning_age)})` : '';
+      const contactPart = bday.phone && bday.phone !== 'Не указан' ? `, ${bday.phone}` : '';
+
+      if (bday.days_until === 0) {
+        insertMasterIfNew(
+          'birthday',
+          `Сегодня день рождения: ${bday.child_name}`,
+          `Сегодня (${bday.date_label}) день рождения у ученика ${bday.child_name}${agePart}! Родитель: ${bday.parent_name}${contactPart}.`,
+          `bday-today:${bday.child_id}:${yearKey}`
+        );
+      } else {
+        insertMasterIfNew(
+          'birthday',
+          `Скоро день рождения: ${bday.child_name}`,
+          `Через ${bday.days_until} дн. (${bday.date_label}) день рождения у ученика ${bday.child_name}${agePart}. Родитель: ${bday.parent_name}${contactPart}.`,
+          `bday-soon:${bday.child_id}:${yearKey}`
+        );
+      }
+    }
+
+    return { masterPushes, parentPushes };
+  });
+
+  for (const mp of created.masterPushes) {
+    void sendPushToMasters(mp).catch((err) => {
+      console.warn('[Ясна Push Master] Ошибка отправки напоминания мастеру:', err);
+    });
+  }
+  for (const pp of created.parentPushes) {
+    void sendPushToFamily(pp.familyId, {
+      title: pp.title,
+      body: pp.body,
+      tag: pp.tag,
+    }).catch((err) => {
+      console.warn('[Ясна Push] Ошибка отправки напоминания по абонементу родителю:', err);
+    });
+  }
+
+  return {
+    masterCreated: created.masterPushes.length,
+    parentCreated: created.parentPushes.length,
+  };
+}
+
 export function startReminderScheduler(): void {
   if (reminderTimer) {
     return;
   }
+  const runAllChecks = () => {
+    try {
+      processUpcomingLessonReminders();
+      processSubscriptionAndBirthdayReminders();
+    } catch (err) {
+      console.error('[Ясна Push] Ошибка проверки автоматических напоминаний:', err);
+    }
+  };
+
   try {
     ensureVapidConfig();
-    processUpcomingLessonReminders();
+    runAllChecks();
   } catch (err) {
     console.error('[Ясна Push] Ошибка инициализации напоминаний:', err);
   }
 
-  reminderTimer = setInterval(() => {
-    try {
-      processUpcomingLessonReminders();
-    } catch (err) {
-      console.error('[Ясна Push] Ошибка проверки напоминаний о занятиях:', err);
-    }
-  }, 5 * 60 * 1000);
+  reminderTimer = setInterval(runAllChecks, 5 * 60 * 1000);
   reminderTimer.unref();
 }

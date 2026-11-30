@@ -1,6 +1,6 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { getDb, HttpError, runInTransaction } from '../db.ts';
-import { createNotification } from './notificationService.ts';
+import { createMasterNotification, createNotification } from './notificationService.ts';
 
 export type BookingStatus = 'booked' | 'attended' | 'missed' | 'canceled';
 export type LessonType = 'group' | 'masterclass' | 'individual' | 'birthday';
@@ -94,10 +94,32 @@ function deductOneLessonOrBalance(
     if (remainingTotal <= 1) {
       createNotification(
         familyId,
-        'Заканчивается абонемент',
         remainingTotal === 0
-          ? 'На вашем абонементе не осталось доступных занятий. Вы можете продлить абонемент в разделе «Оплаты и чеки».'
-          : 'На вашем абонементе осталось 1 занятие. Рекомендуем продлить абонемент заранее.',
+          ? 'Занятия в абонементе закончились'
+          : 'Осталось 1 занятие в абонементе',
+        remainingTotal === 0
+          ? 'В вашем абонементе не осталось доступных занятий. Вы можете продлить абонемент в разделе «Оплаты и чеки».'
+          : 'Осталось 1 занятие в абонементе. Рекомендуем продлить абонемент заранее в разделе «Оплаты и чеки».',
+        db
+      );
+
+      const famInfo = db
+        .prepare('SELECT parent_name, phone FROM families WHERE id = ?')
+        .get(familyId) as { parent_name: string; phone: string } | undefined;
+      const kids = db
+        .prepare('SELECT name FROM children WHERE family_id = ? ORDER BY id ASC')
+        .all(familyId) as Array<{ name: string }>;
+      const who = famInfo
+        ? `${famInfo.parent_name}${kids.length > 0 ? ` (${kids.map((k) => k.name).join(', ')})` : ''}`
+        : `Семья #${familyId}`;
+      createMasterNotification(
+        'subscription',
+        remainingTotal === 0
+          ? 'У ученика закончился абонемент'
+          : 'Осталось 1 занятие в абонементе',
+        remainingTotal === 0
+          ? `У семьи ${who} не осталось занятий в абонементе.`
+          : `У семьи ${who} осталось 1 занятие в абонементе — можно напомнить о продлении.`,
         db
       );
     }
@@ -253,6 +275,21 @@ export function createBooking(params: {
       db
     );
 
+    if (params.familyIdConstraint !== undefined) {
+      const fam = db
+        .prepare('SELECT parent_name, phone FROM families WHERE id = ?')
+        .get(child.family_id) as { parent_name: string; phone: string } | undefined;
+      const parentPart = fam
+        ? `${fam.parent_name}${fam.phone && fam.phone !== 'Не указан' ? `, ${fam.phone}` : ''}`
+        : `Семья #${child.family_id}`;
+      createMasterNotification(
+        'booking',
+        'Новая запись на занятие',
+        `${child.name} (${parentPart}) записан(а) на «${lesson.title}» (${formatDateRu(lesson.start_time)}).`,
+        db
+      );
+    }
+
     return { bookingId: Number(result.lastInsertRowid) };
   });
 }
@@ -312,6 +349,19 @@ export function joinWaitlist(params: {
       `${child.name} добавлен(а) в лист ожидания на «${lesson.title}» (${formatDateRu(lesson.start_time)}). Мы сообщим в кабинете, если появится место.`,
       db
     );
+
+    if (params.familyIdConstraint !== undefined) {
+      const fam = db
+        .prepare('SELECT parent_name, phone FROM families WHERE id = ?')
+        .get(child.family_id) as { parent_name: string; phone: string } | undefined;
+      const parentPart = fam ? fam.parent_name : `Семья #${child.family_id}`;
+      createMasterNotification(
+        'booking',
+        'Запись в лист ожидания',
+        `${child.name} (${parentPart}) в листе ожидания на «${lesson.title}» (${formatDateRu(lesson.start_time)}).`,
+        db
+      );
+    }
 
     return { waitlistId: Number(res.lastInsertRowid) };
   });
@@ -392,6 +442,21 @@ export function cancelBookingByParent(bookingId: number, familyId: number): { ch
       shouldCharge
         ? `Запись ребёнка ${booking.child_name} на «${booking.lesson_title}» отменена менее чем за ${settings.free_cancel_hours} ч. Занятие списано по правилам мастерской.`
         : `Запись ребёнка ${booking.child_name} на «${booking.lesson_title}» отменена без списания.`,
+      db
+    );
+
+    const cancelFam = db
+      .prepare('SELECT parent_name, phone FROM families WHERE id = ?')
+      .get(familyId) as { parent_name: string; phone: string } | undefined;
+    const cancelParent = cancelFam
+      ? `${cancelFam.parent_name}${cancelFam.phone && cancelFam.phone !== 'Не указан' ? `, ${cancelFam.phone}` : ''}`
+      : `Семья #${familyId}`;
+    createMasterNotification(
+      'cancel',
+      'Отмена записи родителем',
+      `${booking.child_name} (${cancelParent}) отменил(а) запись на «${booking.lesson_title}» (${formatDateRu(booking.start_time)})${
+        shouldCharge ? ' — поздняя отмена (списание)' : ' — без списания'
+      }.`,
       db
     );
 

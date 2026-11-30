@@ -353,10 +353,12 @@ describe('Master routes: tariffs, direct subscriptions & lesson editing', () => 
 
     const reminderNotif = db
       .prepare(
-        "SELECT title, message FROM notifications WHERE family_id = ? AND title = 'Напоминание о занятии' ORDER BY id DESC LIMIT 1"
+        `SELECT title, message FROM notifications
+         WHERE family_id = ? AND title LIKE '%занятие'
+         ORDER BY id DESC LIMIT 1`
       )
       .get(family1Id) as { title: string; message: string } | undefined;
-    expect(reminderNotif?.title).toBe('Напоминание о занятии');
+    expect(reminderNotif?.title).toMatch(/^(Сегодня|Завтра) в \d{2}:\d{2} занятие$/);
 
     // Second run must be idempotent (reminder_sent_at already set)
     const sentCountSecond = processUpcomingLessonReminders();
@@ -664,5 +666,143 @@ describe('Master routes: tariffs, direct subscriptions & lesson editing', () => 
       { name: 'Потапова Алиса', age: 11 },
       { name: 'Потапов Тимофей', age: 6 },
     ]);
+  });
+
+  it('notifies masters on booking, cancellation, expiring subscriptions & birthdays, supports multi-device master push, and sends parent receipt-ready alert', async () => {
+    const db = getDb();
+
+    // 1. Register two master devices (Maria & Denis) and reject private SSRF endpoint
+    const badMasterPush = await fetch(`${baseUrl}/api/master/push/subscribe`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${sessionToken}`,
+      },
+      body: JSON.stringify({
+        label: 'Bad',
+        endpoint: 'https://127.0.0.1/push',
+        keys: { p256dh: 'abc123', auth: 'def456' },
+      }),
+    });
+    expect(badMasterPush.status).toBe(400);
+
+    const subMaria = await fetch(`${baseUrl}/api/master/push/subscribe`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${sessionToken}`,
+      },
+      body: JSON.stringify({
+        label: 'Телефон Марии',
+        endpoint: 'https://fcm.googleapis.com/fcm/send/maria-device-1',
+        keys: { p256dh: 'mariaP256dhKey', auth: 'mariaAuthSecret' },
+      }),
+    });
+    expect(subMaria.status).toBe(200);
+
+    const subDenis = await fetch(`${baseUrl}/api/master/push/subscribe`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${sessionToken}`,
+      },
+      body: JSON.stringify({
+        label: 'Телефон Дениса',
+        endpoint: 'https://fcm.googleapis.com/fcm/send/denis-device-1',
+        keys: { p256dh: 'denisP256dhKey', auth: 'denisAuthSecret' },
+      }),
+    });
+    expect(subDenis.status).toBe(200);
+    const subDenisBody = (await subDenis.json()) as {
+      count: number;
+      devices: Array<{ id: number; label: string }>;
+    };
+    expect(subDenisBody.count).toBe(2);
+
+    // 2. Parent attaches receipt -> parent gets "Электронный чек готов"
+    const manualPay = db
+      .prepare(
+        `INSERT INTO payments (family_id, amount, lessons_count, payment_method, status, created_at, paid_at)
+         VALUES (?, 1600, 1, 'cash', 'succeeded', ?, ?)`
+      )
+      .run(family1Id, new Date().toISOString(), new Date().toISOString());
+    const receiptRes = await fetch(
+      `${baseUrl}/api/master/payments/${Number(manualPay.lastInsertRowid)}/receipt-url`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${sessionToken}`,
+        },
+        body: JSON.stringify({ receipt_url: 'https://lknpd.nalog.ru/api/v1/receipt/test-123' }),
+      }
+    );
+    expect(receiptRes.status).toBe(200);
+    const receiptNotif = db
+      .prepare(
+        "SELECT title FROM notifications WHERE family_id = ? AND title = 'Электронный чек готов' ORDER BY id DESC LIMIT 1"
+      )
+      .get(family1Id) as { title: string } | undefined;
+    expect(receiptNotif?.title).toBe('Электронный чек готов');
+
+    // 3. Set child1 birth_date to today in Surgut & trigger reminder check
+    const todaySurgut = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Yekaterinburg',
+      day: '2-digit',
+      month: '2-digit',
+    }).formatToParts(new Date());
+    const dStr = todaySurgut.find((p) => p.type === 'day')?.value ?? '01';
+    const mStr = todaySurgut.find((p) => p.type === 'month')?.value ?? '01';
+    db.prepare('UPDATE children SET birth_date = ? WHERE id = ?').run(
+      `${dStr}.${mStr}.2016`,
+      child1Id
+    );
+
+    const checkRes = await fetch(`${baseUrl}/api/master/notifications/check-reminders`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${sessionToken}` },
+    });
+    expect(checkRes.status).toBe(200);
+
+    const dashRes = await fetch(`${baseUrl}/api/master/dashboard`, {
+      headers: { Authorization: `Bearer ${sessionToken}` },
+    });
+    expect(dashRes.status).toBe(200);
+    const dashBody = (await dashRes.json()) as {
+      master_notifications: Array<{ id: number; category: string; title: string; is_read: number }>;
+      unread_master_notifications_count: number;
+      master_push_devices: Array<{ id: number; label: string }>;
+      upcoming_birthdays: Array<{ child_id: number; days_until: number }>;
+    };
+    expect(dashBody.master_push_devices.length).toBe(2);
+    expect(dashBody.upcoming_birthdays.some((b) => b.child_id === child1Id && b.days_until === 0)).toBe(
+      true
+    );
+    expect(dashBody.master_notifications.some((n) => n.category === 'birthday')).toBe(true);
+    expect(dashBody.unread_master_notifications_count).toBeGreaterThan(0);
+
+    // 4. Mark all master notifications read
+    const readAllRes = await fetch(`${baseUrl}/api/master/notifications/read-all`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${sessionToken}` },
+    });
+    expect(readAllRes.status).toBe(200);
+
+    const unreadAfter = db
+      .prepare('SELECT COUNT(*) AS cnt FROM master_notifications WHERE is_read = 0')
+      .get() as { cnt: number };
+    expect(unreadAfter.cnt).toBe(0);
+
+    // 5. Remove one master device
+    const delDevRes = await fetch(
+      `${baseUrl}/api/master/push/devices/${subDenisBody.devices[0].id}`,
+      {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${sessionToken}` },
+      }
+    );
+    expect(delDevRes.status).toBe(200);
+    const delDevBody = (await delDevRes.json()) as { count: number };
+    expect(delDevBody.count).toBe(1);
   });
 });

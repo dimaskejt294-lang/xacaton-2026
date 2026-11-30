@@ -39,7 +39,7 @@ const SOCIAL_LINKS = [
   {
     name: 'Написать мастеру',
     href: 'https://t.me/denis_avimskiy',
-    title: 'Написать руководителю Денису Авимскому в Telegram',
+    title: 'Написать мастеру в Telegram',
     bgClass: 'hover:border-[#229ED9] hover:text-[#229ED9]',
     icon: (
       <svg viewBox="0 0 24 24" className="h-4 w-4 fill-none stroke-current" strokeWidth="2" aria-hidden="true">
@@ -160,7 +160,6 @@ export const SiteFooter: React.FC<SiteFooterProps> = ({ onNavigate }) => {
                   <Phone className="h-3.5 w-3.5 text-[#C86D2D]" strokeWidth={1.75} />
                   +7 (912) 412-00-05
                 </a>
-                <span className="hidden sm:inline">Руководитель Денис Авимский</span>
               </div>
             </div>
           </div>

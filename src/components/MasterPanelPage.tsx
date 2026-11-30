@@ -12,6 +12,7 @@ import {
   EyeOff,
   FileSpreadsheet,
   FileText,
+  Gift,
   Grid3x3,
   History,
   List,
@@ -39,6 +40,7 @@ import type {
   MasterDashboardData,
   MasterFamily,
   MasterLesson,
+  MasterNotificationCategory,
 } from '../types.ts';
 import {
   bookingStatusClasses,
@@ -67,6 +69,7 @@ import {
   parseTableGrid,
   type ParsedMoyKlassRow,
 } from '../utils/moyklassParser.ts';
+import { setupAutoMasterPush } from '../utils/pushClient.ts';
 import { FamilySearchPicker } from './FamilySearchPicker.tsx';
 import { MonthDateTimePicker } from './MonthDateTimePicker.tsx';
 import { ScheduleCalendarView } from './ScheduleCalendarView.tsx';
@@ -80,7 +83,7 @@ interface MasterPanelPageProps {
   onNavigate: (path: string) => void;
 }
 
-type MasterTab = 'schedule' | 'grid' | 'families' | 'payments' | 'settings';
+type MasterTab = 'schedule' | 'grid' | 'families' | 'payments' | 'notifications' | 'settings';
 
 function isSafeReceiptUrl(rawUrl: string | null | undefined): boolean {
   if (!rawUrl || typeof rawUrl !== 'string') return false;
@@ -255,6 +258,13 @@ export const MasterPanelPage: React.FC<MasterPanelPageProps> = ({ onNavigate }) 
     'Проверка связи! Сюда приходят напоминания о занятиях, чеки об оплате и отметки посещаемости.'
   );
   const [sendingBroadcast, setSendingBroadcast] = useState(false);
+
+  // Master notifications state (single shared master account, always-on push)
+  const [masterPushBusy, setMasterPushBusy] = useState(false);
+  const [checkingReminders, setCheckingReminders] = useState(false);
+  const [notifCategoryFilter, setNotifCategoryFilter] = useState<
+    'all' | MasterNotificationCategory
+  >('all');
 
   // Families & children search / filter / sort / pagination state
   const [familySearchQuery, setFamilySearchQuery] = useState('');
@@ -1594,6 +1604,87 @@ export const MasterPanelPage: React.FC<MasterPanelPageProps> = ({ onNavigate }) 
     await loadDashboard();
   };
 
+  useEffect(() => {
+    if (!authenticated) return;
+    return setupAutoMasterPush(sessionToken);
+  }, [authenticated, sessionToken]);
+
+  const handleSendMasterTestPush = async () => {
+    setMasterPushBusy(true);
+    setBanner(null);
+    try {
+      const res = await masterFetch('/api/master/push/test', {
+        method: 'POST',
+      });
+      const body = (await res.json().catch(() => ({}))) as {
+        sent?: number;
+        removed?: number;
+        error?: string;
+      };
+      if (!res.ok) {
+        setBanner({ type: 'error', text: body.error || 'Не удалось отправить тестовое уведомление' });
+        return;
+      }
+      setBanner({
+        type: 'success',
+        text: 'Тестовое уведомление отправлено и добавлено в ленту.',
+      });
+      await loadDashboard();
+    } finally {
+      setMasterPushBusy(false);
+    }
+  };
+
+  const handleCheckRemindersNow = async () => {
+    setCheckingReminders(true);
+    setBanner(null);
+    try {
+      const res = await masterFetch('/api/master/notifications/check-reminders', {
+        method: 'POST',
+      });
+      const body = (await res.json().catch(() => ({}))) as {
+        lesson_reminders?: number;
+        master_created?: number;
+        parent_created?: number;
+        error?: string;
+      };
+      if (!res.ok) {
+        setBanner({ type: 'error', text: body.error || 'Не удалось выполнить проверку напоминаний' });
+        return;
+      }
+      const total =
+        (body.lesson_reminders ?? 0) + (body.master_created ?? 0) + (body.parent_created ?? 0);
+      setBanner({
+        type: 'success',
+        text:
+          total > 0
+            ? `Проверка выполнена: напоминаний о занятиях родителям — ${body.lesson_reminders ?? 0}, новых уведомлений мастерам — ${body.master_created ?? 0}, родителям по абонементам — ${body.parent_created ?? 0}.`
+            : 'Проверка выполнена: все актуальные напоминания уже были отправлены ранее.',
+      });
+      await loadDashboard();
+    } finally {
+      setCheckingReminders(false);
+    }
+  };
+
+  const handleMarkMasterNotifRead = async (notificationId: number) => {
+    const res = await masterFetch(`/api/master/notifications/${notificationId}/read`, {
+      method: 'POST',
+    });
+    if (res.ok) {
+      await loadDashboard();
+    }
+  };
+
+  const handleMarkAllMasterNotifsRead = async () => {
+    const res = await masterFetch('/api/master/notifications/read-all', {
+      method: 'POST',
+    });
+    if (res.ok) {
+      await loadDashboard();
+    }
+  };
+
   const lessonCountByDate = useMemo(() => {
     const counts: Record<string, number> = {};
     for (const lesson of data?.lessons ?? []) {
@@ -1684,6 +1775,13 @@ export const MasterPanelPage: React.FC<MasterPanelPageProps> = ({ onNavigate }) 
   const allChildrenFlat = (data?.families ?? []).flatMap((f) =>
     f.children.map((c) => ({ ...c, parent_name: f.parent_name }))
   );
+  const unreadMasterCount = data?.unread_master_notifications_count ?? 0;
+  const masterNotificationsList = data?.master_notifications ?? [];
+  const filteredMasterNotifications =
+    notifCategoryFilter === 'all'
+      ? masterNotificationsList
+      : masterNotificationsList.filter((item) => item.category === notifCategoryFilter);
+  const upcomingBirthdays = data?.upcoming_birthdays ?? [];
 
   return (
     <div className="mx-auto max-w-6xl px-4 py-6 sm:px-6 sm:py-8">
@@ -1698,14 +1796,38 @@ export const MasterPanelPage: React.FC<MasterPanelPageProps> = ({ onNavigate }) 
           </h1>
         </div>
 
-        <button
-          type="button"
-          onClick={() => void handleLogout()}
-          className="inline-flex min-h-[44px] cursor-pointer items-center gap-2 rounded-xl border border-[#E5E7EB] bg-white px-4 text-sm font-medium text-[#111827] shadow-sm hover:bg-[#F9FAFB]"
-        >
-          <LogOut className="h-4 w-4 text-[#6B7280]" strokeWidth={1.5} />
-          Выйти
-        </button>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setActiveTab('notifications')}
+            className={`relative inline-flex min-h-[44px] cursor-pointer items-center gap-2 rounded-xl border px-3.5 text-sm font-medium shadow-sm transition-colors ${
+              unreadMasterCount > 0
+                ? 'border-[#FDBA74] bg-[#FDF4ED] text-[#9A3412] hover:bg-[#FCE7D6]'
+                : 'border-[#E5E7EB] bg-white text-[#111827] hover:bg-[#F9FAFB]'
+            }`}
+          >
+            {unreadMasterCount > 0 ? (
+              <BellRing className="h-4 w-4 text-[#C86D2D]" strokeWidth={1.75} />
+            ) : (
+              <Bell className="h-4 w-4 text-[#6B7280]" strokeWidth={1.5} />
+            )}
+            <span className="hidden sm:inline">Уведомления</span>
+            {unreadMasterCount > 0 && (
+              <span className="inline-flex min-w-[20px] items-center justify-center rounded-full bg-[#C86D2D] px-1.5 py-0.5 text-[11px] font-bold text-white tabular-nums">
+                {unreadMasterCount}
+              </span>
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => void handleLogout()}
+            className="inline-flex min-h-[44px] cursor-pointer items-center gap-2 rounded-xl border border-[#E5E7EB] bg-white px-4 text-sm font-medium text-[#111827] shadow-sm hover:bg-[#F9FAFB]"
+          >
+            <LogOut className="h-4 w-4 text-[#6B7280]" strokeWidth={1.5} />
+            Выйти
+          </button>
+        </div>
       </div>
 
       {/* KPI Strip */}
@@ -1782,6 +1904,7 @@ export const MasterPanelPage: React.FC<MasterPanelPageProps> = ({ onNavigate }) 
             { id: 'grid', label: 'Журнал (клеточки)', icon: Grid3x3 },
             { id: 'families', label: 'Семьи и абонементы', icon: Users },
             { id: 'payments', label: 'Оплаты и чеки', icon: FileText },
+            { id: 'notifications', label: 'Уведомления', icon: Bell },
             { id: 'settings', label: 'Документы согласий и правила', icon: Settings },
           ] as const
         ).map((tab) => {
@@ -1800,6 +1923,15 @@ export const MasterPanelPage: React.FC<MasterPanelPageProps> = ({ onNavigate }) 
             >
               <Icon className="h-4 w-4" strokeWidth={1.5} />
               <span>{tab.label}</span>
+              {tab.id === 'notifications' && unreadMasterCount > 0 && (
+                <span
+                  className={`inline-flex min-w-[20px] items-center justify-center rounded-full px-1.5 py-0.5 text-[11px] font-bold tabular-nums ${
+                    isActive ? 'bg-white text-[#C86D2D]' : 'bg-[#C86D2D] text-white'
+                  }`}
+                >
+                  {unreadMasterCount}
+                </span>
+              )}
             </button>
           );
         })}
@@ -3155,7 +3287,7 @@ export const MasterPanelPage: React.FC<MasterPanelPageProps> = ({ onNavigate }) 
 
                           <button
                             type="button"
-                            onClick={() => onNavigate(`/lk/${family.access_token}`)}
+                            onClick={() => onNavigate(`/lk/${encodeURIComponent(family.access_token)}?preview=1`)}
                             className="inline-flex min-h-[40px] cursor-pointer items-center gap-1.5 rounded-xl border border-[#E5E7EB] bg-white px-3.5 text-xs font-medium text-[#111827] hover:bg-[#F9FAFB]"
                           >
                             <ExternalLink className="h-3.5 w-3.5 text-[#C86D2D]" strokeWidth={1.5} />
@@ -4738,6 +4870,296 @@ export const MasterPanelPage: React.FC<MasterPanelPageProps> = ({ onNavigate }) 
                   </div>
                 </motion.div>
               )}
+
+              {/* TAB: MASTER NOTIFICATIONS & PUSH DEVICES */}
+              {activeTab === 'notifications' && (
+                <motion.div
+                  key="m-notifications"
+                  initial={{ opacity: 0, y: 8 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  exit={{ opacity: 0, y: -6 }}
+                  transition={{ duration: 0.16 }}
+                  className="space-y-6"
+                >
+                  {/* Shared master notifications summary */}
+                  <div className="rounded-2xl border border-[#E5E7EB] bg-white p-5 shadow-[0_1px_3px_rgba(0,0,0,0.04)]">
+                    <div className="flex flex-wrap items-start justify-between gap-4">
+                      <div>
+                        <h2 className="font-display text-lg font-semibold text-[#111827]">
+                          Автоматические уведомления мастерской
+                        </h2>
+                        <p className="mt-1 max-w-2xl text-xs leading-relaxed text-[#6B7280]">
+                          Уведомления работают постоянно для общего аккаунта мастера и приходят на
+                          все устройства, на которых открыта панель управления.
+                        </p>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => void handleSendMasterTestPush()}
+                          disabled={masterPushBusy}
+                          className="inline-flex min-h-[40px] cursor-pointer items-center gap-1.5 rounded-xl border border-[#E5E7EB] bg-[#F9FAFB] px-3.5 text-xs font-medium text-[#111827] hover:bg-[#F3F4F6] disabled:opacity-60"
+                        >
+                          <BellRing className="h-3.5 w-3.5 text-[#C86D2D]" strokeWidth={1.75} />
+                          Тестовое уведомление
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleCheckRemindersNow()}
+                          disabled={checkingReminders}
+                          className="inline-flex min-h-[40px] cursor-pointer items-center gap-1.5 rounded-xl border border-[#E5E7EB] bg-white px-3.5 text-xs font-medium text-[#111827] hover:bg-[#F9FAFB] disabled:opacity-60"
+                        >
+                          <RefreshCw
+                            className={`h-3.5 w-3.5 text-[#6B7280] ${checkingReminders ? 'animate-spin' : ''}`}
+                            strokeWidth={1.75}
+                          />
+                          Проверить абонементы и ДР
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="mt-4 grid gap-3 sm:grid-cols-2">
+                      <div className="rounded-xl border border-[#E5E7EB] bg-[#F9FAFB] p-3.5 text-xs text-[#374151]">
+                        <div className="font-semibold text-[#111827]">
+                          Что приходит в аккаунт мастера:
+                        </div>
+                        <ul className="mt-1.5 space-y-1 text-[#6B7280]">
+                          <li>• Новая запись на занятие или в лист ожидания</li>
+                          <li>• Новая оплата (ЮKassa или заявка на оплату)</li>
+                          <li>• Отмена записи родителем</li>
+                          <li>• Заканчивается абонемент (осталось 1 занятие или срок ≤ 7 дн.)</li>
+                          <li>• Напоминание о дне рождения ученика (за 1–3 дня и в сам день)</li>
+                        </ul>
+                      </div>
+                      <div className="rounded-xl border border-[#E5E7EB] bg-[#F9FAFB] p-3.5 text-xs text-[#374151]">
+                        <div className="font-semibold text-[#111827]">
+                          Что автоматически приходит родителям:
+                        </div>
+                        <ul className="mt-1.5 space-y-1 text-[#6B7280]">
+                          <li>• «Электронный чек готов» — когда мастер прикрепил чек</li>
+                          <li>• «Завтра в HH:MM занятие» — напоминание за сутки до занятия</li>
+                          <li>• «Осталось 1 занятие в абонементе» — после списания урока</li>
+                          <li>• Подтверждения записи, отмены и отметки посещаемости</li>
+                        </ul>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Upcoming Birthdays Card (next 14 days) */}
+                  <div className="rounded-2xl border border-[#E5E7EB] bg-white p-5 shadow-[0_1px_3px_rgba(0,0,0,0.04)]">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <Gift className="h-5 w-5 text-[#C86D2D]" strokeWidth={1.75} />
+                        <h3 className="font-display text-base font-semibold text-[#111827]">
+                          Ближайшие дни рождения учеников ({upcomingBirthdays.length})
+                        </h3>
+                      </div>
+                      <span className="text-xs text-[#6B7280]">На ближайшие 14 дней</span>
+                    </div>
+
+                    {upcomingBirthdays.length === 0 ? (
+                      <p className="mt-3 text-sm text-[#6B7280]">
+                        В ближайшие 14 дней дней рождения учеников нет (проверяются ученики с
+                        указанной датой рождения в карточке).
+                      </p>
+                    ) : (
+                      <div className="mt-3 grid gap-2.5 sm:grid-cols-2">
+                        {upcomingBirthdays.map((bday) => (
+                          <div
+                            key={bday.child_id}
+                            className={`flex items-center justify-between gap-3 rounded-xl border p-3.5 ${
+                              bday.days_until === 0
+                                ? 'border-[#FDBA74] bg-[#FDF4ED]'
+                                : 'border-[#E5E7EB] bg-[#F9FAFB]'
+                            }`}
+                          >
+                            <div className="min-w-0">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="font-semibold text-[#111827]">
+                                  {bday.child_name}
+                                </span>
+                                <span
+                                  className={`rounded-md px-2 py-0.5 text-[11px] font-semibold tabular-nums ${
+                                    bday.days_until === 0
+                                      ? 'bg-[#C86D2D] text-white'
+                                      : 'bg-white text-[#92400E] ring-1 ring-[#FDE68A]'
+                                  }`}
+                                >
+                                  {bday.days_until === 0
+                                    ? `Сегодня · ${bday.date_label}`
+                                    : `Через ${bday.days_until} дн. · ${bday.date_label}`}
+                                </span>
+                              </div>
+                              <div className="mt-1 text-xs text-[#6B7280]">
+                                {bday.turning_age
+                                  ? `Исполняется ${pluralizeYears(bday.turning_age)} · `
+                                  : ''}
+                                {bday.parent_name}
+                                {bday.phone && bday.phone !== 'Не указан'
+                                  ? ` · ${bday.phone}`
+                                  : ''}
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => openStudentCard(bday.family_id, bday.child_id)}
+                              className="inline-flex min-h-[36px] shrink-0 cursor-pointer items-center rounded-lg border border-[#E5E7EB] bg-white px-3 text-xs font-medium text-[#111827] hover:bg-[#F3F4F6]"
+                            >
+                              Карточка
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Master Notifications Feed */}
+                  <div className="rounded-2xl border border-[#E5E7EB] bg-white p-5 shadow-[0_1px_3px_rgba(0,0,0,0.04)]">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div>
+                        <h3 className="font-display text-base font-semibold text-[#111827]">
+                          Лента событий мастерской ({filteredMasterNotifications.length})
+                        </h3>
+                        <p className="mt-0.5 text-xs text-[#6B7280]">
+                          Все уведомления сохраняются здесь и дублируются push-сообщениями на
+                          подключённые телефоны.
+                        </p>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        {unreadMasterCount > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => void handleMarkAllMasterNotifsRead()}
+                            className="inline-flex min-h-[38px] cursor-pointer items-center gap-1.5 rounded-xl border border-[#E5E7EB] bg-white px-3 text-xs font-medium text-[#111827] hover:bg-[#F9FAFB]"
+                          >
+                            <CheckCircle2 className="h-3.5 w-3.5 text-[#065F46]" strokeWidth={1.75} />
+                            Отметить все прочитанными
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => void loadDashboard()}
+                          className="inline-flex min-h-[38px] cursor-pointer items-center gap-1.5 rounded-xl border border-[#E5E7EB] bg-[#F9FAFB] px-3 text-xs font-medium text-[#111827] hover:bg-[#F3F4F6]"
+                        >
+                          <RefreshCw className="h-3.5 w-3.5 text-[#6B7280]" strokeWidth={1.75} />
+                          Обновить
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* Category filters */}
+                    <div className="mt-4 flex flex-wrap gap-1.5">
+                      {(
+                        [
+                          { id: 'all', label: 'Все' },
+                          { id: 'booking', label: 'Записи' },
+                          { id: 'payment', label: 'Оплаты' },
+                          { id: 'cancel', label: 'Отмены' },
+                          { id: 'subscription', label: 'Абонементы' },
+                          { id: 'birthday', label: 'Дни рождения' },
+                        ] as const
+                      ).map((cat) => (
+                        <button
+                          key={cat.id}
+                          type="button"
+                          onClick={() => setNotifCategoryFilter(cat.id)}
+                          className={`min-h-[34px] cursor-pointer rounded-lg px-3 text-xs font-medium transition-colors ${
+                            notifCategoryFilter === cat.id
+                              ? 'bg-[#C86D2D] text-white'
+                              : 'border border-[#E5E7EB] bg-[#F9FAFB] text-[#6B7280] hover:text-[#111827]'
+                          }`}
+                        >
+                          {cat.label}
+                        </button>
+                      ))}
+                    </div>
+
+                    {filteredMasterNotifications.length === 0 ? (
+                      <div className="mt-4 rounded-xl border border-dashed border-[#E5E7EB] bg-[#F9FAFB] px-4 py-8 text-center text-sm text-[#6B7280]">
+                        Событий в этой категории пока нет.
+                      </div>
+                    ) : (
+                      <div className="mt-4 space-y-2.5">
+                        {filteredMasterNotifications.map((item) => {
+                          const catStyle: Record<
+                            MasterNotificationCategory,
+                            { label: string; cls: string }
+                          > = {
+                            booking: {
+                              label: 'Запись',
+                              cls: 'bg-[#ECFDF5] text-[#065F46]',
+                            },
+                            payment: {
+                              label: 'Оплата',
+                              cls: 'bg-[#EFF6FF] text-[#1D4ED8]',
+                            },
+                            cancel: {
+                              label: 'Отмена',
+                              cls: 'bg-[#FEF2F2] text-[#991B1B]',
+                            },
+                            subscription: {
+                              label: 'Абонемент',
+                              cls: 'bg-[#FFFBEB] text-[#92400E]',
+                            },
+                            birthday: {
+                              label: 'День рождения',
+                              cls: 'bg-[#FDF4ED] text-[#9A3412]',
+                            },
+                            general: {
+                              label: 'Мастерская',
+                              cls: 'bg-[#F3F4F6] text-[#374151]',
+                            },
+                          };
+                          const badge = catStyle[item.category] ?? catStyle.general;
+                          return (
+                            <div
+                              key={item.id}
+                              className={`flex flex-col justify-between gap-3 rounded-xl border p-4 sm:flex-row sm:items-start ${
+                                item.is_read === 0
+                                  ? 'border-[#FDBA74] bg-[#FFFBF7]'
+                                  : 'border-[#E5E7EB] bg-white'
+                              }`}
+                            >
+                              <div className="min-w-0 flex-1">
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <span
+                                    className={`rounded-md px-2 py-0.5 text-[11px] font-semibold ${badge.cls}`}
+                                  >
+                                    {badge.label}
+                                  </span>
+                                  <span className="text-xs text-[#9CA3AF] tabular-nums">
+                                    {formatDateTimeRu(item.created_at)}
+                                  </span>
+                                  {item.is_read === 0 && (
+                                    <span className="h-2 w-2 rounded-full bg-[#C86D2D]" />
+                                  )}
+                                </div>
+                                <div className="mt-1.5 text-sm font-semibold text-[#111827]">
+                                  {item.title}
+                                </div>
+                                <p className="mt-1 text-xs leading-relaxed text-[#374151]">
+                                  {item.message}
+                                </p>
+                              </div>
+
+                              {item.is_read === 0 && (
+                                <button
+                                  type="button"
+                                  onClick={() => void handleMarkMasterNotifRead(item.id)}
+                                  className="inline-flex min-h-[36px] shrink-0 cursor-pointer items-center rounded-lg border border-[#E5E7EB] bg-white px-3 text-xs font-medium text-[#111827] hover:bg-[#F9FAFB]"
+                                >
+                                  Прочитано
+                                </button>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                </motion.div>
+              )}
             </AnimatePresence>
           </div>
         )
@@ -4858,7 +5280,7 @@ export const MasterPanelPage: React.FC<MasterPanelPageProps> = ({ onNavigate }) 
                         type="button"
                         onClick={() => {
                           setSelectedStudentCard(null);
-                          onNavigate(`/lk/${selectedFamily.access_token}`);
+                          onNavigate(`/lk/${encodeURIComponent(selectedFamily.access_token)}?preview=1`);
                         }}
                         className="inline-flex min-h-[38px] cursor-pointer items-center gap-1.5 rounded-xl border border-[#E5E7EB] bg-white px-3.5 text-xs font-semibold text-[#111827] hover:bg-[#F9FAFB]"
                       >

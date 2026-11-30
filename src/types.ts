@@ -237,6 +237,41 @@ export interface AttendanceLogItem {
   lesson_title: string;
 }
 
+export type MasterNotificationCategory =
+  | 'booking'
+  | 'payment'
+  | 'cancel'
+  | 'subscription'
+  | 'birthday'
+  | 'general';
+
+export interface MasterNotificationItem {
+  id: number;
+  category: MasterNotificationCategory;
+  title: string;
+  message: string;
+  is_read: number;
+  created_at: string;
+}
+
+export interface MasterPushDevice {
+  id: number;
+  label: string;
+  created_at: string;
+}
+
+export interface UpcomingBirthdayItem {
+  child_id: number;
+  child_name: string;
+  family_id: number;
+  parent_name: string;
+  phone: string;
+  birth_date: string;
+  days_until: number;
+  turning_age: number | null;
+  date_label: string;
+}
+
 export interface MasterDashboardData {
   lessons: MasterLesson[];
   families: MasterFamily[];
@@ -247,4 +282,8 @@ export interface MasterDashboardData {
   legal_documents: LegalDocumentItem[];
   settings: WorkshopSettings;
   db_size_bytes: number;
+  master_notifications?: MasterNotificationItem[];
+  unread_master_notifications_count?: number;
+  master_push_devices?: MasterPushDevice[];
+  upcoming_birthdays?: UpcomingBirthdayItem[];
 }

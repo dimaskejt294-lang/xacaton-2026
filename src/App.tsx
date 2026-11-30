@@ -22,26 +22,45 @@ function readSavedToken(): string | null {
   }
 }
 
-function parseRoute(pathname: string): {
+function parseRoute(rawPath: string): {
   view: ActiveView;
   familyToken: string | null;
+  isMasterPreview: boolean;
 } {
+  const [cleanPath, queryPart = ''] = rawPath.split('?');
+  const pathname = cleanPath.split('#')[0] || '/';
+  const searchParams = new URLSearchParams(queryPart.split('#')[0]);
+  const isMasterPreview = searchParams.get('preview') === '1';
+
   if (pathname === '/master' || pathname === '/master/login') {
-    return { view: 'master', familyToken: null };
+    return { view: 'master', familyToken: null, isMasterPreview: false };
   }
   const lkMatch = pathname.match(/^\/lk\/([^/]+)\/?$/);
   if (lkMatch?.[1]) {
-    return { view: 'parent', familyToken: decodeURIComponent(lkMatch[1]) };
+    return {
+      view: 'parent',
+      familyToken: decodeURIComponent(lkMatch[1]),
+      isMasterPreview,
+    };
   }
-  return { view: 'schedule', familyToken: null };
+  return { view: 'schedule', familyToken: null, isMasterPreview: false };
+}
+
+interface LaunchParamsLike {
+  targetURL?: string;
+}
+
+interface LaunchQueueLike {
+  setConsumer: (consumer: (params: LaunchParamsLike) => void) => void;
 }
 
 export default function App() {
   const [theme, setTheme] = useState<ThemeMode>(getInitialTheme);
   const [savedFamilyToken, setSavedFamilyToken] = useState<string | null>(readSavedToken);
-  const [pathname, setPathname] = useState<string>(() => {
+  const [currentLocation, setCurrentLocation] = useState<string>(() => {
     const initialPath = window.location.pathname;
-    if (initialPath === '/') {
+    const initialSearch = window.location.search;
+    if (initialPath === '/' && !initialSearch && !window.location.hash) {
       const token = readSavedToken();
       const isStandalone =
         window.matchMedia('(display-mode: standalone)').matches ||
@@ -52,21 +71,59 @@ export default function App() {
         return lkPath;
       }
     }
-    return initialPath;
+    return `${initialPath}${initialSearch}`;
   });
 
   useEffect(() => {
-    const onPopState = () => {
-      setPathname(window.location.pathname);
+    const syncLocation = () => {
+      const next = `${window.location.pathname}${window.location.search}`;
+      setCurrentLocation((prev) => (prev === next ? prev : next));
     };
-    window.addEventListener('popstate', onPopState);
-    return () => window.removeEventListener('popstate', onPopState);
+
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        syncLocation();
+      }
+    };
+
+    window.addEventListener('popstate', syncLocation);
+    window.addEventListener('hashchange', syncLocation);
+    document.addEventListener('visibilitychange', onVisibility);
+
+    const launchQueue = (window as unknown as { launchQueue?: LaunchQueueLike }).launchQueue;
+    if (launchQueue && typeof launchQueue.setConsumer === 'function') {
+      launchQueue.setConsumer((launchParams) => {
+        if (!launchParams?.targetURL) return;
+        try {
+          const parsed = new URL(launchParams.targetURL, window.location.origin);
+          if (parsed.origin !== window.location.origin) return;
+          const next = `${parsed.pathname}${parsed.search}`;
+          if (parsed.pathname.startsWith('/lk/') || parsed.pathname === '/master' || parsed.pathname === '/schedule') {
+            if (next !== `${window.location.pathname}${window.location.search}`) {
+              window.history.pushState({}, '', next);
+            }
+            setCurrentLocation(next);
+            window.scrollTo({ top: 0, behavior: 'smooth' });
+          }
+        } catch {
+          // Ignore malformed launch URL
+        }
+      });
+    }
+
+    return () => {
+      window.removeEventListener('popstate', syncLocation);
+      window.removeEventListener('hashchange', syncLocation);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
   }, []);
 
   const navigate = useCallback((nextPath: string) => {
-    if (nextPath !== window.location.pathname) {
-      window.history.pushState({}, '', nextPath);
-      setPathname(nextPath);
+    const normalized = nextPath.startsWith('/') ? nextPath : `/${nextPath}`;
+    const current = `${window.location.pathname}${window.location.search}`;
+    if (normalized !== current) {
+      window.history.pushState({}, '', normalized);
+      setCurrentLocation(normalized);
       window.scrollTo({ top: 0, behavior: 'smooth' });
     }
   }, []);
@@ -93,7 +150,7 @@ export default function App() {
 
   const handleParentLogout = useCallback(() => {
     handleTokenInvalid();
-    if (parseRoute(window.location.pathname).view !== 'schedule') {
+    if (parseRoute(`${window.location.pathname}${window.location.search}`).view !== 'schedule') {
       navigate('/');
     }
   }, [handleTokenInvalid, navigate]);
@@ -106,7 +163,7 @@ export default function App() {
     });
   }, []);
 
-  const route = parseRoute(pathname);
+  const route = parseRoute(currentLocation);
 
   return (
     <MotionConfig reducedMotion="user">
@@ -134,7 +191,9 @@ export default function App() {
 
           {route.view === 'parent' && route.familyToken && (
             <ParentCabinetPage
+              key={route.familyToken}
               token={route.familyToken}
+              isPreview={route.isMasterPreview}
               onNavigate={navigate}
               onTokenValid={handleTokenValid}
               onLogout={handleParentLogout}

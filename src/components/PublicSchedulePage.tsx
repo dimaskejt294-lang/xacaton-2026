@@ -186,7 +186,7 @@ export const PublicSchedulePage: React.FC<PublicSchedulePageProps> = ({
 
   const loadFamilySummary = async (token: string): Promise<ChildProfile[] | null> => {
     try {
-      const res = await fetch(`/api/lk/${encodeURIComponent(token)}`);
+      const res = await fetch(`/api/lk/${encodeURIComponent(token)}`, { cache: 'no-store' });
       if (res.status === 404) {
         onTokenInvalid?.();
         setFamilyParentName(null);
@@ -762,10 +762,6 @@ export const PublicSchedulePage: React.FC<PublicSchedulePageProps> = ({
             <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-medium text-[#6B7280] sm:gap-2 sm:text-xs">
               <MapPin className="h-3.5 w-3.5 text-[#C86D2D]" strokeWidth={1.5} />
               <span>г. Сургут, ул. 30 лет Победы, 21/3</span>
-              <span aria-hidden="true" className="hidden sm:inline">
-                ·
-              </span>
-              <span className="hidden sm:inline">Руководитель Денис Авимский</span>
             </div>
 
             {factCards.length > 0 && (
@@ -2032,11 +2028,11 @@ export const PublicSchedulePage: React.FC<PublicSchedulePageProps> = ({
                       </div>
 
                       <p className="mt-2.5 text-[11px] text-[#6B7280]">
-                        Если потеряете ссылку — руководитель мастерской Денис Авимский (
+                        Если потеряете ссылку — в мастерской (
                         <a href="tel:+79124120005" className="font-semibold text-[#C86D2D] underline">
                           +7 (912) 412-00-05
                         </a>
-                        ) всегда сможет отправить её вам повторно.
+                        ) всегда смогут отправить её вам повторно.
                       </p>
                     </div>
 
